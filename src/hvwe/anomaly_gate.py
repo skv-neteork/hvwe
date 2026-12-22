@@ -590,23 +590,9 @@ class FamiliarSceneMonitor:
             }
         return None
 
-    def observe_step(
-        self,
-        brain: Any,
-        step_out: Dict[str, Any],
-        pulses: Sequence[Any],
-        tick: int,
-    ) -> Dict[str, Any]:
-        """Evaluate one RightHemisphere.step() against the familiar baseline."""
-        me = brain.core.instances.get(brain.self_id)
-        me_pos = me.coords.copy() if me is not None else np.zeros(3, dtype=np.float32)
-
-        surprises = step_out.get("surprises") or {}
-        surp_vals = [float(v) for v in surprises.values()]
-        raw_max_surp = max(surp_vals) if surp_vals else 0.0
-        raw_mean_surp = float(np.mean(surp_vals)) if surp_vals else 0.0
-
-        candidate_map: Dict[str, Dict[str, Any]] = {}
+    def _collect_frame_known(
+        self, pulses: Sequence[Any]
+    ) -> Tuple[List[Tuple[int, Dict[str, Any], np.ndarray, Optional[np.ndarray]]], Set[int]]:
         frame_known: List[Tuple[int, Dict[str, Any], np.ndarray, Optional[np.ndarray]]] = []
         displaced_baseline_refs: Set[int] = set()
         for idx, p in enumerate(pulses or (), start=1):
@@ -626,7 +612,19 @@ class FamiliarSceneMonitor:
                     displaced_baseline_refs.add(r)
             elif r in self.discovered:
                 frame_known.append((r, self.discovered[r], c, s))
+        return frame_known, displaced_baseline_refs
 
+    def _collect_step_candidates(
+        self,
+        brain: Any,
+        pulses: Sequence[Any],
+        me_pos: np.ndarray,
+        surprises: Dict[Any, Any],
+        frame_known: List[Tuple[int, Dict[str, Any], np.ndarray, Optional[np.ndarray]]],
+        displaced_baseline_refs: Set[int],
+        tick: int,
+    ) -> Dict[str, Dict[str, Any]]:
+        candidate_map: Dict[str, Dict[str, Any]] = {}
         for idx, p in enumerate(pulses or (), start=1):
             if isinstance(p, dict):
                 src_id = int(p.get("source_type_id", 4))
@@ -655,24 +653,16 @@ class FamiliarSceneMonitor:
             inst = brain.core.instances.get(iid) if iid is not None else None
             eff_vel = inst.velocity if (inst is not None and float(np.linalg.norm(inst.velocity)) > 1e-3) else vel
 
-            # 1. Dynamic approach / collision forecast hazard
             hz = self._check_dynamic_hazard(brain, iid, pos, eff_vel, me_pos)
             if hz is not None:
                 key = f"DYNAMIC_HAZARD:{ref}"
                 candidate_map[key] = {
-                    "key": key,
-                    "kind": "DYNAMIC_HAZARD",
-                    "ref": ref,
-                    "iid": iid,
-                    "label": label,
-                    "xyz": pos.tolist(),
-                    "vel": eff_vel.tolist(),
-                    "conf": conf,
-                    **hz,
+                    "key": key, "kind": "DYNAMIC_HAZARD", "ref": ref, "iid": iid,
+                    "label": label, "xyz": pos.tolist(), "vel": eff_vel.tolist(),
+                    "conf": conf, **hz,
                 }
                 continue
 
-            # 2. Known baseline object -> check geometric displacement
             anchor = self.baseline.get(ref)
             if anchor is not None:
                 anchor["obs_count"] = int(anchor.get("obs_count", 1)) + 1
@@ -680,14 +670,9 @@ class FamiliarSceneMonitor:
                 if shift_m >= self.displacement_thresh_m:
                     key = f"DISPLACED_OBJECT:{ref}"
                     ev_disp: Dict[str, Any] = {
-                        "key": key,
-                        "kind": "DISPLACED_OBJECT",
-                        "ref": ref,
-                        "iid": iid,
-                        "label": anchor["label"],
-                        "from_xyz": anchor["xyz"].tolist(),
-                        "to_xyz": pos.tolist(),
-                        "shift_m": shift_m,
+                        "key": key, "kind": "DISPLACED_OBJECT", "ref": ref, "iid": iid,
+                        "label": anchor["label"], "from_xyz": anchor["xyz"].tolist(),
+                        "to_xyz": pos.tolist(), "shift_m": shift_m,
                         "surprise_sigma": float(surprises.get(iid, 0.0)) if iid is not None else 0.0,
                     }
                     props = self.get_object_properties(ref)
@@ -695,12 +680,8 @@ class FamiliarSceneMonitor:
                         ev_disp["properties"] = props
                     candidate_map[key] = ev_disp
             else:
-                # 3. Cross-class 3D deduplication against known baseline & discovered objects
                 match = self._match_known_3d_object(
-                    pos,
-                    size,
-                    frame_known=frame_known,
-                    displaced_baseline_refs=displaced_baseline_refs,
+                    pos, size, frame_known=frame_known, displaced_baseline_refs=displaced_baseline_refs,
                 )
                 if match is not None:
                     pool_name, known_ref, known_obj, match_dist = match
@@ -711,10 +692,8 @@ class FamiliarSceneMonitor:
                         known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
                         self.dedup_merges += 1
                         self.dedup_events.append({
-                            "tick": int(tick),
-                            "pool": pool_name,
-                            "incoming_ref": int(ref),
-                            "incoming_label": label,
+                            "tick": int(tick), "pool": pool_name,
+                            "incoming_ref": int(ref), "incoming_label": label,
                             "merged_into_ref": int(known_ref),
                             "canonical_label": str(known_obj["label"]),
                             "dist": round(match_dist, 5),
@@ -723,22 +702,22 @@ class FamiliarSceneMonitor:
                         known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
                     continue
 
-                # 4. Truly unknown object in an unoccupied 3D location
                 key = f"NEW_OBJECT:{ref}"
                 candidate_map[key] = {
-                    "key": key,
-                    "kind": "NEW_OBJECT",
-                    "ref": ref,
-                    "iid": iid,
-                    "label": label,
-                    "xyz": pos.tolist(),
+                    "key": key, "kind": "NEW_OBJECT", "ref": ref, "iid": iid,
+                    "label": label, "xyz": pos.tolist(),
                     "size": size.tolist() if size is not None else None,
-                    "dist_m": float(np.linalg.norm(pos - me_pos)),
-                    "conf": conf,
+                    "dist_m": float(np.linalg.norm(pos - me_pos)), "conf": conf,
                 }
+        return candidate_map
 
-        newly_confirmed_keys, confirmed_active_keys = self.gate.update(tick, set(candidate_map.keys()))
-
+    def _confirm_step_events(
+        self,
+        newly_confirmed_keys: Set[str],
+        candidate_map: Dict[str, Dict[str, Any]],
+        displaced_baseline_refs: Set[int],
+        tick: int,
+    ) -> List[Dict[str, Any]]:
         newly_confirmed_events: List[Dict[str, Any]] = []
         for k in sorted(newly_confirmed_keys):
             if k not in candidate_map:
@@ -747,7 +726,6 @@ class FamiliarSceneMonitor:
             if ev["kind"] == "NEW_OBJECT":
                 ev_pos = np.asarray(ev["xyz"], dtype=np.float32)
                 ev_size = np.asarray(ev["size"], dtype=np.float32) if ev.get("size") is not None else None
-                # Guard against two cross-class NEW_OBJECTs confirming on the exact same tick
                 dup = self._match_known_3d_object(ev_pos, ev_size, displaced_baseline_refs=displaced_baseline_refs)
                 if dup is not None and dup[1] != ev["ref"]:
                     pool_name, known_ref, known_obj, match_dist = dup
@@ -757,10 +735,8 @@ class FamiliarSceneMonitor:
                     known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
                     self.dedup_merges += 1
                     self.dedup_events.append({
-                        "tick": int(tick),
-                        "pool": pool_name,
-                        "incoming_ref": int(ev["ref"]),
-                        "incoming_label": str(ev["label"]),
+                        "tick": int(tick), "pool": pool_name,
+                        "incoming_ref": int(ev["ref"]), "incoming_label": str(ev["label"]),
                         "merged_into_ref": int(known_ref),
                         "canonical_label": str(known_obj["label"]),
                         "dist": round(match_dist, 5),
@@ -769,33 +745,49 @@ class FamiliarSceneMonitor:
                 disc_ref = int(ev["ref"])
                 disc_props = dict(self._pending_properties.pop(disc_ref, {}))
                 self.discovered[disc_ref] = {
-                    "ref": disc_ref,
-                    "label": str(ev["label"]),
-                    "xyz": ev_pos.copy(),
-                    "size": ev_size.copy() if ev_size is not None else None,
-                    "alt_labels": [],
-                    "obs_count": 1,
-                    "first_tick": int(tick),
+                    "ref": disc_ref, "label": str(ev["label"]),
+                    "xyz": ev_pos.copy(), "size": ev_size.copy() if ev_size is not None else None,
+                    "alt_labels": [], "obs_count": 1, "first_tick": int(tick),
                     "properties": disc_props,
                 }
                 if disc_props and not ev.get("properties"):
                     ev["properties"] = dict(disc_props)
             if ev["kind"] == "DISPLACED_OBJECT" and self.property_memory is not None:
                 self.property_memory.observe_property(
-                    obj_id=str(ev["ref"]),
-                    cls=str(ev.get("label", "unknown")),
-                    key="movable",
-                    positive=True,
-                    lod="L1",
-                    weight=0.95,
-                    note="DISPLACED_OBJECT",
+                    obj_id=str(ev["ref"]), cls=str(ev.get("label", "unknown")),
+                    key="movable", positive=True, lod="L1", weight=0.95, note="DISPLACED_OBJECT",
                 )
             if not ev.get("properties"):
                 ev_props = self.get_object_properties(int(ev["ref"]))
                 if ev_props:
                     ev["properties"] = ev_props
             newly_confirmed_events.append(ev)
+        return newly_confirmed_events
 
+    def observe_step(
+        self,
+        brain: Any,
+        step_out: Dict[str, Any],
+        pulses: Sequence[Any],
+        tick: int,
+    ) -> Dict[str, Any]:
+        """Evaluate one RightHemisphere.step() against the familiar baseline."""
+        me = brain.core.instances.get(brain.self_id)
+        me_pos = me.coords.copy() if me is not None else np.zeros(3, dtype=np.float32)
+
+        surprises = step_out.get("surprises") or {}
+        surp_vals = [float(v) for v in surprises.values()]
+        raw_max_surp = max(surp_vals) if surp_vals else 0.0
+        raw_mean_surp = float(np.mean(surp_vals)) if surp_vals else 0.0
+
+        frame_known, displaced_baseline_refs = self._collect_frame_known(pulses)
+        candidate_map = self._collect_step_candidates(
+            brain, pulses, me_pos, surprises, frame_known, displaced_baseline_refs, tick
+        )
+        newly_confirmed_keys, confirmed_active_keys = self.gate.update(tick, set(candidate_map.keys()))
+        newly_confirmed_events = self._confirm_step_events(
+            newly_confirmed_keys, candidate_map, displaced_baseline_refs, tick
+        )
         confirmed_active_events = [candidate_map[k] for k in sorted(confirmed_active_keys) if k in candidate_map]
 
         llm_delta: Optional[Dict[str, Any]] = None
@@ -824,3 +816,4 @@ class FamiliarSceneMonitor:
             "raw_max_surprise": round(raw_max_surp, 4),
             "raw_mean_surprise": round(raw_mean_surp, 4),
         }
+

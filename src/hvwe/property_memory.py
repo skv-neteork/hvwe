@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from .world_history import enable_wal
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -127,10 +128,14 @@ class PropertyMemory:
         self,
         db_path: str = ":memory:",
         min_instances_to_generalize: int = 3,
+        auto_commit: bool = True,
     ):
         self.db_path = db_path
         self.min_instances_to_generalize = max(2, int(min_instances_to_generalize))
         self.db = sqlite3.connect(db_path, check_same_thread=False)
+        enable_wal(self.db)
+        self.auto_commit = bool(auto_commit)
+        self._dirty_writes = 0
         self.db.row_factory = sqlite3.Row
         self._init_schema()
         # Горячий кеш упреждающей подгрузки (prefetch_for_route)
@@ -250,7 +255,7 @@ class PropertyMemory:
             """,
             (c, k, lod_s, alpha, beta, val_json, now),
         )
-        self.db.commit()
+        self._maybe_commit()
         self._invalidate_prefetch(cls=c)
         ev = HypothesisEvidence(alpha=alpha, beta=beta, llr=0.0)
         return _format_entry(ev=ev, status="PRIOR", lod=lod_s, source="prior", scope="blueprint", value=val)
@@ -295,7 +300,7 @@ class PropertyMemory:
             """,
             (oid, c, k, lod_s, alpha, beta, val_json, now),
         )
-        self.db.commit()
+        self._maybe_commit()
         self._invalidate_prefetch(obj_id=oid)
         ev = HypothesisEvidence(alpha=alpha, beta=beta, llr=0.0)
         return _format_entry(ev=ev, status="PRIOR", lod=lod_s, source="prior", scope="instance_override", value=val)
@@ -414,7 +419,7 @@ class PropertyMemory:
 
         # Проверяем автоматическую дистилляцию вверх в Blueprint класса
         distilled = self._maybe_distill_to_blueprint(c, k, eff_lod, now)
-        self.db.commit()
+        self._maybe_commit()
         self._invalidate_prefetch(obj_id=oid, cls=c if distilled else None)
 
         res = _format_entry(
@@ -693,7 +698,7 @@ class PropertyMemory:
             """,
             (a, t, k, lod_s, ev.alpha, ev.beta, ev.llr, ev.confirmations, ev.opportunity_misses, status, now),
         )
-        self.db.commit()
+        self._maybe_commit()
         return {
             "actor_cls": a,
             "target_cls": t,
@@ -747,7 +752,35 @@ class PropertyMemory:
             "known": True,
         }
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self.db
+
+    def _maybe_commit(self) -> None:
+        self._dirty_writes += 1
+        if self.auto_commit:
+            self.flush()
+
+    def flush(self) -> int:
+        """Сбрасывает накопленные изменения свойств в SQLite одним коммитом."""
+        n = self._dirty_writes
+        if n > 0 or self.db.in_transaction:
+            self.db.commit()
+            self._dirty_writes = 0
+        return n
+
+    def prune_stale(self, ttl_sec: float = 3600.0, now_ts: Optional[float] = None) -> int:
+        """Удаляет старые неподтверждённые наблюдения старше TTL."""
+        cutoff = (time.time() if now_ts is None else float(now_ts)) - float(ttl_sec)
+        cur = self.db.execute(
+            "DELETE FROM prop_instances WHERE status != 'CONFIRMED' AND updated_at < ?",
+            (cutoff,),
+        )
+        self.db.commit()
+        return cur.rowcount
+
     def close(self) -> None:
+        self.flush()
         if getattr(self, "db", None) is not None:
             try:
                 self.db.close()

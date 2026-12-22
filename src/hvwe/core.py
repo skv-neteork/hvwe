@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Tuple
 from collections import deque
 import sqlite3
+from .world_history import enable_wal
 import json
 import time
 import numpy as np

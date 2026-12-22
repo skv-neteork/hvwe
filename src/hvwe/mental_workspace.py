@@ -509,34 +509,18 @@ class MentalWorkspace:
     # Реальная 3D-навигация и 3D-пронос по загруженному scene_graph.json
     # ------------------------------------------------------------------
 
-    def _plan_scene_footprint_path(
+    def _classify_scene_obstacles(
         self,
         start_xyz: np.ndarray,
         goal_xyz: np.ndarray,
-        footprint_hx: float,
-        footprint_hz: float,
-        height_m: Optional[float] = None,
-        grid_step_m: Optional[float] = None,
-        allow_push_movable: bool = True,
-        space_id: Optional[int] = None,
-        slope_deg: float = 0.0,
-        cargo_mass_kg: float = 0.0,
-    ) -> Dict[str, Any]:
-        """Детерминированный A* проход/пронос XZ-отпечатка (2*hx x 2*hz) через реальные 3D AABB сцены."""
-        t0 = time.perf_counter()
-        self._refresh_scene_properties()
-
-        hx = max(1e-4, float(footprint_hx))
-        hz = max(1e-4, float(footprint_hz))
-
-        # 1. Фильтрация препятствий по высоте (если задана) и свойствам PropertyMemory
+        height_m: Optional[float],
+        allow_push_movable: bool,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         hard_obs: List[Dict[str, Any]] = []
         movable_obs: List[Dict[str, Any]] = []
         passable_obs: List[Dict[str, Any]] = []
-
         y_lo = min(float(start_xyz[1]), float(goal_xyz[1]))
         y_hi = y_lo + float(height_m) if height_m is not None else None
-
         for obj in self._scene_objects:
             if y_hi is not None:
                 if obj["max_xyz"][1] < y_lo or obj["min_xyz"][1] > y_hi:
@@ -547,8 +531,18 @@ class MentalWorkspace:
                 movable_obs.append(obj)
             else:
                 hard_obs.append(obj)
+        return hard_obs, movable_obs, passable_obs
 
-        # 2. Прямая проверка отрезка start -> goal
+    def _check_direct_segment(
+        self,
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        hx: float,
+        hz: float,
+        hard_obs: List[Dict[str, Any]],
+        movable_obs: List[Dict[str, Any]],
+        passable_obs: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], float, bool]:
         direct_collisions: List[Dict[str, Any]] = []
         direct_movable: List[Dict[str, Any]] = []
         passed_passable: List[str] = []
@@ -564,11 +558,8 @@ class MentalWorkspace:
                 direct_min_clr = clr
             if clr < 0.0:
                 direct_collisions.append({
-                    "obj_id": obj["id"],
-                    "label": obj["label"],
-                    "clearance_m": round(clr, 4),
-                    "movable": False,
-                    "can_push": False,
+                    "obj_id": obj["id"], "label": obj["label"],
+                    "clearance_m": round(clr, 4), "movable": False, "can_push": False,
                 })
 
         for obj in movable_obs:
@@ -579,11 +570,8 @@ class MentalWorkspace:
             )
             if clr < 0.0:
                 direct_movable.append({
-                    "obj_id": obj["id"],
-                    "label": obj["label"],
-                    "clearance_m": round(clr, 4),
-                    "movable": True,
-                    "can_push": True,
+                    "obj_id": obj["id"], "label": obj["label"],
+                    "clearance_m": round(clr, 4), "movable": True, "can_push": True,
                 })
 
         for obj in passable_obs:
@@ -598,206 +586,192 @@ class MentalWorkspace:
         direct_collisions.sort(key=lambda d: (d["clearance_m"], d["obj_id"]))
         direct_movable.sort(key=lambda d: (d["clearance_m"], d["obj_id"]))
         direct_clear = (len(direct_collisions) == 0 and len(direct_movable) == 0)
+        return direct_collisions, direct_movable, passed_passable, direct_min_clr, direct_clear
 
-        straight_dist = float(math.hypot(goal_xyz[0] - start_xyz[0], goal_xyz[2] - start_xyz[2]))
-
-        # 3. Если прямой путь полностью чист — не тратим время на сетку, строим прямую траекторию
-        path_xyz: List[List[float]] = []
-        pushable_used: List[Dict[str, Any]] = []
-        path_found = False
-        min_path_clr = direct_min_clr if math.isfinite(direct_min_clr) else 999.0
-
-        if direct_clear:
-            n_pts = max(2, min(20, int(math.ceil(straight_dist / max(0.05, min(hx, hz)))) + 1))
-            ts = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
-            path_xyz = [
-                [
-                    round(float(start_xyz[0] + t * (goal_xyz[0] - start_xyz[0])), 4),
-                    round(float(start_xyz[1] + t * (goal_xyz[1] - start_xyz[1])), 4),
-                    round(float(start_xyz[2] + t * (goal_xyz[2] - start_xyz[2])), 4),
-                ]
-                for t in ts
-            ]
-            path_found = True
+    def _run_astar_detour(
+        self,
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        hx: float,
+        hz: float,
+        grid_step_m: Optional[float],
+        hard_obs: List[Dict[str, Any]],
+        movable_obs: List[Dict[str, Any]],
+        passable_obs: List[Dict[str, Any]],
+        passed_passable: List[str],
+        default_min_clr: float,
+    ) -> Tuple[List[List[float]], bool, float, List[Dict[str, Any]], List[str]]:
+        if self._scene_bounds is not None:
+            bmin = np.minimum(self._scene_bounds[0], np.minimum(start_xyz, goal_xyz))
+            bmax = np.maximum(self._scene_bounds[1], np.maximum(start_xyz, goal_xyz))
         else:
-            # 4. Строим компактную детерминированную XZ-сетку и ищем A*-обход
-            if self._scene_bounds is not None:
-                bmin = np.minimum(self._scene_bounds[0], np.minimum(start_xyz, goal_xyz))
-                bmax = np.maximum(self._scene_bounds[1], np.maximum(start_xyz, goal_xyz))
+            bmin = np.minimum(start_xyz, goal_xyz)
+            bmax = np.maximum(start_xyz, goal_xyz)
+
+        margin = max(hx, hz) * 2.0 + 0.15 * self._scene_scale_m
+        x_min, x_max = float(bmin[0] - margin), float(bmax[0] + margin)
+        z_min, z_max = float(bmin[2] - margin), float(bmax[2] + margin)
+        span = max(x_max - x_min, z_max - z_min, 1e-3)
+
+        step = max(1e-3, float(grid_step_m)) if grid_step_m is not None else max(span / 64.0, min(hx, hz) * 0.35, 1e-3)
+        nx = max(4, min(96, int(math.ceil((x_max - x_min) / step)) + 1))
+        nz = max(4, min(96, int(math.ceil((z_max - z_min) / step)) + 1))
+        step_x = (x_max - x_min) / max(1, nx - 1)
+        step_z = (z_max - z_min) / max(1, nz - 1)
+        xs = np.linspace(x_min, x_max, nx, dtype=np.float64)
+        zs = np.linspace(z_min, z_max, nz, dtype=np.float64)
+
+        blocked = np.zeros((nx, nz), dtype=bool)
+        for obj in hard_obs:
+            ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
+            ehx, ehz = float(obj["half_extents"][0]) + hx, float(obj["half_extents"][2]) + hz
+            ix_mask, iz_mask = np.abs(xs - ox) < ehx, np.abs(zs - oz) < ehz
+            if np.any(ix_mask) and np.any(iz_mask):
+                blocked[np.ix_(ix_mask, iz_mask)] = True
+
+        push_mask = np.zeros((nx, nz), dtype=bool)
+        for obj in movable_obs:
+            ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
+            ehx, ehz = float(obj["half_extents"][0]) + hx, float(obj["half_extents"][2]) + hz
+            ix_mask, iz_mask = np.abs(xs - ox) < ehx, np.abs(zs - oz) < ehz
+            if np.any(ix_mask) and np.any(iz_mask):
+                push_mask[np.ix_(ix_mask, iz_mask)] = True
+
+        sx = int(np.clip(round((start_xyz[0] - x_min) / max(1e-9, step_x)), 0, nx - 1))
+        sz = int(np.clip(round((start_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
+        gx = int(np.clip(round((goal_xyz[0] - x_min) / max(1e-9, step_x)), 0, nx - 1))
+        gz = int(np.clip(round((goal_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
+
+        start_hard_blocked = any(
+            _point_to_aabb_clearance_xz(
+                float(start_xyz[0]), float(start_xyz[2]), hx, hz,
+                float(o["pos"][0]), float(o["pos"][2]),
+                float(o["half_extents"][0]), float(o["half_extents"][2]),
+            ) < 0.0
+            for o in hard_obs
+        )
+        goal_hard_blocked = any(
+            _point_to_aabb_clearance_xz(
+                float(goal_xyz[0]), float(goal_xyz[2]), hx, hz,
+                float(o["pos"][0]), float(o["pos"][2]),
+                float(o["half_extents"][0]), float(o["half_extents"][2]),
+            ) < 0.0
+            for o in hard_obs
+        )
+
+        if start_hard_blocked or goal_hard_blocked or blocked[sx, sz] or blocked[gx, gz]:
+            return [], False, default_min_clr, [], passed_passable
+
+        diag_cost = math.hypot(step_x, step_z)
+        nbrs = (
+            (1, 0, step_x), (-1, 0, step_x), (0, 1, step_z), (0, -1, step_z),
+            (1, 1, diag_cost), (1, -1, diag_cost), (-1, 1, diag_cost), (-1, -1, diag_cost),
+        )
+        g_score: Dict[Tuple[int, int], float] = {(sx, sz): 0.0}
+        came_from: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {(sx, sz): None}
+        h0 = math.hypot((gx - sx) * step_x, (gz - sz) * step_z)
+        open_heap: List[Tuple[float, float, int, int]] = [(h0, 0.0, sx, sz)]
+        closed: set = set()
+        reached = False
+
+        while open_heap:
+            _, g_cur, cx, cz = heapq.heappop(open_heap)
+            if (cx, cz) in closed:
+                continue
+            closed.add((cx, cz))
+            if (cx, cz) == (gx, gz):
+                reached = True
+                break
+            for ddx, ddz, base_c in nbrs:
+                nx_i, nz_i = cx + ddx, cz + ddz
+                if not (0 <= nx_i < nx and 0 <= nz_i < nz):
+                    continue
+                if blocked[nx_i, nz_i] or (nx_i, nz_i) in closed:
+                    continue
+                if ddx != 0 and ddz != 0 and (blocked[cx + ddx, cz] or blocked[cx, cz + ddz]):
+                    continue
+                mult = 6.0 if push_mask[nx_i, nz_i] else 1.0
+                ng = g_cur + base_c * mult
+                if ng < g_score.get((nx_i, nz_i), float("inf")):
+                    g_score[(nx_i, nz_i)] = ng
+                    came_from[(nx_i, nz_i)] = (cx, cz)
+                    h = math.hypot((gx - nx_i) * step_x, (gz - nz_i) * step_z)
+                    heapq.heappush(open_heap, (ng + h, ng, nx_i, nz_i))
+
+        if not reached:
+            return [], False, default_min_clr, [], passed_passable
+
+        cells_chain: List[Tuple[int, int]] = []
+        cur_c: Optional[Tuple[int, int]] = (gx, gz)
+        while cur_c is not None:
+            cells_chain.append(cur_c)
+            cur_c = came_from[cur_c]
+        cells_chain.reverse()
+
+        n_c = len(cells_chain)
+        raw_pts = []
+        for idx_c, (ix, iz) in enumerate(cells_chain):
+            if idx_c == 0:
+                raw_pts.append(start_xyz.copy())
+            elif idx_c == n_c - 1:
+                raw_pts.append(goal_xyz.copy())
             else:
-                bmin = np.minimum(start_xyz, goal_xyz)
-                bmax = np.maximum(start_xyz, goal_xyz)
+                t = idx_c / max(1, n_c - 1)
+                y_v = float(start_xyz[1] + t * (goal_xyz[1] - start_xyz[1]))
+                raw_pts.append(np.array([float(xs[ix]), y_v, float(zs[iz])], dtype=np.float64))
 
-            margin = max(hx, hz) * 2.0 + 0.15 * self._scene_scale_m
-            x_min, x_max = float(bmin[0] - margin), float(bmax[0] + margin)
-            z_min, z_max = float(bmin[2] - margin), float(bmax[2] + margin)
-            span = max(x_max - x_min, z_max - z_min, 1e-3)
-
-            if grid_step_m is not None:
-                step = max(1e-3, float(grid_step_m))
-            else:
-                step = max(span / 64.0, min(hx, hz) * 0.35, 1e-3)
-
-            nx = max(4, min(96, int(math.ceil((x_max - x_min) / step)) + 1))
-            nz = max(4, min(96, int(math.ceil((z_max - z_min) / step)) + 1))
-            step_x = (x_max - x_min) / max(1, nx - 1)
-            step_z = (z_max - z_min) / max(1, nz - 1)
-
-            xs = np.linspace(x_min, x_max, nx, dtype=np.float64)
-            zs = np.linspace(z_min, z_max, nz, dtype=np.float64)
-
-            blocked = np.zeros((nx, nz), dtype=bool)
+        path_xyz = [[round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)] for p in raw_pts]
+        min_path_clr = float("inf")
+        seen_push: Dict[str, Dict[str, Any]] = {}
+        seen_pass: set = set(passed_passable)
+        for p in raw_pts:
             for obj in hard_obs:
-                ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
-                ehx = float(obj["half_extents"][0]) + hx
-                ehz = float(obj["half_extents"][2]) + hz
-                ix_mask = np.abs(xs - ox) < ehx
-                iz_mask = np.abs(zs - oz) < ehz
-                if np.any(ix_mask) and np.any(iz_mask):
-                    blocked[np.ix_(ix_mask, iz_mask)] = True
-
-            push_mask = np.zeros((nx, nz), dtype=bool)
-            for obj in movable_obs:
-                ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
-                ehx = float(obj["half_extents"][0]) + hx
-                ehz = float(obj["half_extents"][2]) + hz
-                ix_mask = np.abs(xs - ox) < ehx
-                iz_mask = np.abs(zs - oz) < ehz
-                if np.any(ix_mask) and np.any(iz_mask):
-                    push_mask[np.ix_(ix_mask, iz_mask)] = True
-
-            sx = int(np.clip(round((start_xyz[0] - x_min) / max(1e-9, step_x)), 0, nx - 1))
-            sz = int(np.clip(round((start_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
-            gx = int(np.clip(round((goal_xyz[0] - x_min) / max(1e-9, step_x)), 0, nx - 1))
-            gz = int(np.clip(round((goal_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
-
-            # Проверяем точные стартовую и целевую точки против hard_obs
-            start_hard_blocked = any(
-                _point_to_aabb_clearance_xz(
-                    float(start_xyz[0]), float(start_xyz[2]), hx, hz,
-                    float(o["pos"][0]), float(o["pos"][2]),
-                    float(o["half_extents"][0]), float(o["half_extents"][2]),
-                ) < 0.0
-                for o in hard_obs
-            )
-            goal_hard_blocked = any(
-                _point_to_aabb_clearance_xz(
-                    float(goal_xyz[0]), float(goal_xyz[2]), hx, hz,
-                    float(o["pos"][0]), float(o["pos"][2]),
-                    float(o["half_extents"][0]), float(o["half_extents"][2]),
-                ) < 0.0
-                for o in hard_obs
-            )
-
-            if not start_hard_blocked and not goal_hard_blocked and not blocked[sx, sz] and not blocked[gx, gz]:
-                # Детерминированный 8-связный A*
-                diag_cost = math.hypot(step_x, step_z)
-                nbrs = (
-                    (1, 0, step_x), (-1, 0, step_x),
-                    (0, 1, step_z), (0, -1, step_z),
-                    (1, 1, diag_cost), (1, -1, diag_cost),
-                    (-1, 1, diag_cost), (-1, -1, diag_cost),
+                clr = _point_to_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz,
+                    float(obj["pos"][0]), float(obj["pos"][2]),
+                    float(obj["half_extents"][0]), float(obj["half_extents"][2]),
                 )
-                g_score: Dict[Tuple[int, int], float] = {(sx, sz): 0.0}
-                came_from: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {(sx, sz): None}
-                h0 = math.hypot((gx - sx) * step_x, (gz - sz) * step_z)
-                open_heap: List[Tuple[float, float, int, int]] = [(h0, 0.0, sx, sz)]
-                closed: set = set()
-                reached = False
+                if clr < min_path_clr:
+                    min_path_clr = clr
+            for obj in movable_obs:
+                clr = _point_to_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz,
+                    float(obj["pos"][0]), float(obj["pos"][2]),
+                    float(obj["half_extents"][0]), float(obj["half_extents"][2]),
+                )
+                if clr < 0.0:
+                    prev = seen_push.get(obj["id"])
+                    if prev is None or clr < prev["clearance_m"]:
+                        seen_push[obj["id"]] = {
+                            "obj_id": obj["id"], "label": obj["label"],
+                            "clearance_m": round(clr, 4), "movable": True, "can_push": True,
+                        }
+            for obj in passable_obs:
+                clr = _point_to_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz,
+                    float(obj["pos"][0]), float(obj["pos"][2]),
+                    float(obj["half_extents"][0]), float(obj["half_extents"][2]),
+                )
+                if clr < 0.0:
+                    seen_pass.add(obj["id"])
 
-                while open_heap:
-                    _, g_cur, cx, cz = heapq.heappop(open_heap)
-                    if (cx, cz) in closed:
-                        continue
-                    closed.add((cx, cz))
-                    if (cx, cz) == (gx, gz):
-                        reached = True
-                        break
-                    for ddx, ddz, base_c in nbrs:
-                        nx_i, nz_i = cx + ddx, cz + ddz
-                        if not (0 <= nx_i < nx and 0 <= nz_i < nz):
-                            continue
-                        if blocked[nx_i, nz_i] or (nx_i, nz_i) in closed:
-                            continue
-                        # Запрещаем срезать угол по диагонали сквозь заблокированную клетку
-                        if ddx != 0 and ddz != 0 and (blocked[cx + ddx, cz] or blocked[cx, cz + ddz]):
-                            continue
-                        mult = 6.0 if push_mask[nx_i, nz_i] else 1.0
-                        ng = g_cur + base_c * mult
-                        if ng < g_score.get((nx_i, nz_i), float("inf")):
-                            g_score[(nx_i, nz_i)] = ng
-                            came_from[(nx_i, nz_i)] = (cx, cz)
-                            h = math.hypot((gx - nx_i) * step_x, (gz - nz_i) * step_z)
-                            heapq.heappush(open_heap, (ng + h, ng, nx_i, nz_i))
+        pushable_used = sorted(seen_push.values(), key=lambda d: (d["clearance_m"], d["obj_id"]))
+        if not math.isfinite(min_path_clr):
+            min_path_clr = 999.0
+        return path_xyz, True, min_path_clr, pushable_used, sorted(seen_pass)
 
-                if reached:
-                    cells_chain: List[Tuple[int, int]] = []
-                    cur_c: Optional[Tuple[int, int]] = (gx, gz)
-                    while cur_c is not None:
-                        cells_chain.append(cur_c)
-                        cur_c = came_from[cur_c]
-                    cells_chain.reverse()
-
-                    # Преобразуем в мировые координаты (с точными start_xyz и goal_xyz на концах)
-                    n_c = len(cells_chain)
-                    raw_pts = []
-                    for idx_c, (ix, iz) in enumerate(cells_chain):
-                        if idx_c == 0:
-                            raw_pts.append(start_xyz.copy())
-                        elif idx_c == n_c - 1:
-                            raw_pts.append(goal_xyz.copy())
-                        else:
-                            t = idx_c / max(1, n_c - 1)
-                            y_v = float(start_xyz[1] + t * (goal_xyz[1] - start_xyz[1]))
-                            raw_pts.append(np.array([float(xs[ix]), y_v, float(zs[iz])], dtype=np.float64))
-
-                    path_xyz = [[round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)] for p in raw_pts]
-                    path_found = True
-
-                    # Вычисляем минимальный просвет вдоль найденного пути и задетые movable/passable объекты
-                    min_path_clr = float("inf")
-                    seen_push: Dict[str, Dict[str, Any]] = {}
-                    seen_pass: set = set(passed_passable)
-                    for p in raw_pts:
-                        for obj in hard_obs:
-                            clr = _point_to_aabb_clearance_xz(
-                                float(p[0]), float(p[2]), hx, hz,
-                                float(obj["pos"][0]), float(obj["pos"][2]),
-                                float(obj["half_extents"][0]), float(obj["half_extents"][2]),
-                            )
-                            if clr < min_path_clr:
-                                min_path_clr = clr
-                        for obj in movable_obs:
-                            clr = _point_to_aabb_clearance_xz(
-                                float(p[0]), float(p[2]), hx, hz,
-                                float(obj["pos"][0]), float(obj["pos"][2]),
-                                float(obj["half_extents"][0]), float(obj["half_extents"][2]),
-                            )
-                            if clr < 0.0:
-                                prev = seen_push.get(obj["id"])
-                                if prev is None or clr < prev["clearance_m"]:
-                                    seen_push[obj["id"]] = {
-                                        "obj_id": obj["id"],
-                                        "label": obj["label"],
-                                        "clearance_m": round(clr, 4),
-                                        "movable": True,
-                                        "can_push": True,
-                                    }
-                        for obj in passable_obs:
-                            clr = _point_to_aabb_clearance_xz(
-                                float(p[0]), float(p[2]), hx, hz,
-                                float(obj["pos"][0]), float(obj["pos"][2]),
-                                float(obj["half_extents"][0]), float(obj["half_extents"][2]),
-                            )
-                            if clr < 0.0:
-                                seen_pass.add(obj["id"])
-
-                    pushable_used = sorted(seen_push.values(), key=lambda d: (d["clearance_m"], d["obj_id"]))
-                    passed_passable = sorted(seen_pass)
-                    if not math.isfinite(min_path_clr):
-                        min_path_clr = 999.0
-
-        # 5. Длина пути и проверка физики места (physics_map) вдоль маршрута
+    def _evaluate_path_physics(
+        self,
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        path_xyz: List[List[float]],
+        path_found: bool,
+        direct_min_clr: float,
+        direct_collisions: List[Dict[str, Any]],
+        space_id: Optional[int],
+        slope_deg: float,
+        cargo_mass_kg: float,
+    ) -> Tuple[float, float, bool, List[Dict[str, Any]]]:
         path_len = 0.0
         if path_found and len(path_xyz) >= 2:
             for i in range(1, len(path_xyz)):
@@ -834,7 +808,58 @@ class MentalWorkspace:
                 "mu": round(float(min_mu), 3),
                 "slope_deg": float(slope_deg),
             })
+        return path_len, min_mu, slip_risk, bottlenecks
 
+    def _plan_scene_footprint_path(
+        self,
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        footprint_hx: float,
+        footprint_hz: float,
+        height_m: Optional[float] = None,
+        grid_step_m: Optional[float] = None,
+        allow_push_movable: bool = True,
+        space_id: Optional[int] = None,
+        slope_deg: float = 0.0,
+        cargo_mass_kg: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Детерминированный A* проход/пронос XZ-отпечатка (2*hx x 2*hz) через реальные 3D AABB сцены."""
+        t0 = time.perf_counter()
+        self._refresh_scene_properties()
+        hx = max(1e-4, float(footprint_hx))
+        hz = max(1e-4, float(footprint_hz))
+
+        hard_obs, movable_obs, passable_obs = self._classify_scene_obstacles(
+            start_xyz, goal_xyz, height_m, allow_push_movable
+        )
+        direct_collisions, direct_movable, passed_passable, direct_min_clr, direct_clear = self._check_direct_segment(
+            start_xyz, goal_xyz, hx, hz, hard_obs, movable_obs, passable_obs
+        )
+        straight_dist = float(math.hypot(goal_xyz[0] - start_xyz[0], goal_xyz[2] - start_xyz[2]))
+        default_min_clr = direct_min_clr if math.isfinite(direct_min_clr) else 999.0
+
+        if direct_clear:
+            n_pts = max(2, min(20, int(math.ceil(straight_dist / max(0.05, min(hx, hz)))) + 1))
+            ts = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
+            path_xyz = [
+                [
+                    round(float(start_xyz[0] + t * (goal_xyz[0] - start_xyz[0])), 4),
+                    round(float(start_xyz[1] + t * (goal_xyz[1] - start_xyz[1])), 4),
+                    round(float(start_xyz[2] + t * (goal_xyz[2] - start_xyz[2])), 4),
+                ]
+                for t in ts
+            ]
+            path_found, min_path_clr, pushable_used = True, default_min_clr, []
+        else:
+            path_xyz, path_found, min_path_clr, pushable_used, passed_passable = self._run_astar_detour(
+                start_xyz, goal_xyz, hx, hz, grid_step_m,
+                hard_obs, movable_obs, passable_obs, passed_passable, default_min_clr,
+            )
+
+        path_len, min_mu, slip_risk, bottlenecks = self._evaluate_path_physics(
+            start_xyz, goal_xyz, path_xyz, path_found, direct_min_clr, direct_collisions,
+            space_id, slope_deg, cargo_mass_kg,
+        )
         feasible = bool(path_found and not slip_risk)
         detour_ratio = (path_len / straight_dist) if (path_found and straight_dist > 1e-6) else (1.0 if path_found else 0.0)
 
@@ -858,6 +883,7 @@ class MentalWorkspace:
             "bottlenecks": bottlenecks,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
 
     def imagine_scene_walk(
         self,
