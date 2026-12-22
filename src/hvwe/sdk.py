@@ -16,6 +16,7 @@ from .experimental.cortical_memory import CorticalPairMemory
 from .mental_workspace import MentalWorkspace
 from .callosum import CallosumBus, P0_AUTONOMOUS, P1_INTERRUPT, P2_MANDATORY, P3_DESIRABLE
 from .property_memory import PropertyMemory
+from .world_history import WorldDBConfig, WorldHistory
 
 import logging as _logging
 _log = _logging.getLogger(__name__)
@@ -30,7 +31,12 @@ class RightHemisphere:
         self.dt = dt
         self.vector_dim = vector_dim
         self.lightweight = bool(lightweight)
-        self.property_memory = PropertyMemory(db_path=memory_path)
+        self.db_config = WorldDBConfig()
+        self.property_memory = PropertyMemory(
+            db_path=memory_path,
+            auto_commit=self.db_config.auto_commit_properties,
+        )
+        self.world_history = WorldHistory(self.property_memory.conn, config=self.db_config)
         self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
         self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
         self.ctrl = CognitiveController(
@@ -303,34 +309,19 @@ class RightHemisphere:
         self.callosum.emit(P2_MANDATORY, "SCENE_CUT", cut_info, self.tick)
         return True
 
-    def _raw_step(self, pulses: Optional[List[Union[SensoryPulse, dict]]] = None,
-             dt: Optional[float] = None, ego_yaw_rad: float = 0.0) -> dict:
-        """
-        Принимает список SensoryPulse от любых адаптеров (vision / audio / text).
-        Переводит сферическую и декартову ошибку в Sigma_xyz (ego -> world) и обновляет 3D-мир.
-        """
-        if dt is not None:
-            self.dt = dt
-            self.loop.dt = dt
-        self.tick += 1
-        self.core.tick_counter = self.tick
-        me = self.core.instances[self.self_id]
-        me.coords[1] = 0.0
-        me.velocity[1] = 0.0
-
+    def _detect_scene_cut_step(self, pulses: Optional[List[Union[SensoryPulse, dict]]]) -> bool:
         _pl = list(pulses or [])
         _key = lambda i, p: ((p.get("source_type_id", 4) if isinstance(p, dict) else p.source_type_id),
                              (p.get("external_ref", i) if isinstance(p, dict) else p.external_ref))
         _pred = lambda p: 0 if isinstance(p, dict) else int(getattr(p, "predicted", 0))
-        curr_refs = {_key(i, p) for i, p in enumerate(_pl, 1) if _pred(p) == 0}                 # реально увиденные
-        # объект, ушедший из поля зрения из-за движения камеры (прогноз «вне кадра»), исчезновением не считается
+        curr_refs = {_key(i, p) for i, p in enumerate(_pl, 1) if _pred(p) == 0}
         explained = {_key(i, p) for i, p in enumerate(_pl, 1) if _pred(p) == 2}
         scene_cut_detected = False
         _pend = getattr(self, "_cut_pending", None)
-        if _pend is not None:                                  # склейка ждёт подтверждения: вернулись ли старые объекты?
+        if _pend is not None:
             back = len(_pend["refs"] & (curr_refs | explained)) / float(len(_pend["refs"]))
             if back > 0.25:
-                self._cut_pending = None                       # ложная тревога (поворот/заслон/толпа): сцена не стирается
+                self._cut_pending = None
                 self.false_cuts_cancelled = getattr(self, "false_cuts_cancelled", 0) + 1
             else:
                 _pend["wait"] -= 1
@@ -349,11 +340,13 @@ class RightHemisphere:
                     self._cut_pending = {"refs": set(self._prev_visible_refs), "wait": wait, "ess": _prev_ess, "bps": _prev_bps}
         if curr_refs and getattr(self, "_cut_pending", None) is None:
             self._prev_visible_refs = curr_refs | explained
+        return scene_cut_detected
 
-        obs = list()
-        visible_iids = set()
+    def _build_step_observations(
+        self, pulses: Optional[List[Union[SensoryPulse, dict]]], me: Any, ego_yaw_rad: float
+    ) -> List[dict]:
+        obs = []
         self.last_covariances.clear()
-
         for idx, item in enumerate(pulses or list(), start=1):
             if isinstance(item, dict):
                 sp = SensoryPulse(
@@ -373,7 +366,6 @@ class RightHemisphere:
                 sp = item
 
             w_coords, cov_xyz = sp.to_world_coords_and_cov(ego_pos=me.coords, ego_yaw_rad=ego_yaw_rad)
-            # Эффективная одномерная сигма для фильтра Калмана с учётом сферической дуги ошибки
             eff_sigma = float(np.sqrt(np.trace(cov_xyz) / 3.0))
             if sp.essence_vector is not None and len(sp.essence_vector) == self.vector_dim:
                 ess = np.asarray(sp.essence_vector, dtype=np.float32)
@@ -399,14 +391,12 @@ class RightHemisphere:
                 v_raw = np.asarray(sp.velocity, dtype=np.float32)
                 v_key = (sp.source_type_id, sp.external_ref)
                 v_prev = self._ema_vels.get(v_key)
-                # Если мяч/предмет резко сменил вертикальный знак (отскок от пола - -> + или удар ладонью/щитом + -> -), не размазываем удар сглаживанием!
                 is_vert_bounce = (
                     v_prev is not None and (
                         (float(v_prev[1]) < -0.8 and float(v_raw[1]) > 0.2)
                         or (float(v_prev[1]) > 0.8 and float(v_raw[1]) < -0.2)
                     )
                 )
-                # Если скачок по глубине/горизонтали > 9 м/с (артефакт глубины на краю силуэта) — гасим выброс!
                 jump_xz = float(np.hypot(v_raw[0] - v_prev[0], v_raw[2] - v_prev[2])) if v_prev is not None else 0.0
                 if v_prev is not None and (jump_xz > 9.0 or (not is_vert_bounce and float(np.linalg.norm(v_raw - v_prev)) > 9.0)):
                     v_clean = 0.85 * v_prev + 0.15 * (v_raw * (9.0 / float(np.linalg.norm(v_raw) + 1e-6)))
@@ -427,8 +417,10 @@ class RightHemisphere:
 
             iid = self.core.ext_refs.get((sp.source_type_id, sp.external_ref))
             obs.append({"iid": iid, "pulse": p_dict, "sigma": eff_sigma, "collision": False, "cov_xyz": cov_xyz, "props": sp.props, "is_agent": sp.is_agent, "raw_name": sp.name})
+        return obs
 
-        loop_res = self.loop.step(obs)
+    def _process_loop_outcomes(self, obs: List[dict], loop_res: dict, me: Any):
+        visible_iids = set()
         instant_l1: Dict[int, str] = {}
         forked_bps = []
         surprises_raw = loop_res["surprises"]
@@ -440,6 +432,7 @@ class RightHemisphere:
                 if nbp is not None:
                     forked_bps.append({"iid": int(s_iid), "new_bp_id": nbp, "error_m": round(s_err, 2)})
                     self.callosum.emit(P2_MANDATORY, "PROTOTYPE_FORKED_3SIGMA", forked_bps[-1], self.tick)
+
         for o in obs:
             key = (o["pulse"]["source_type_id"], o["pulse"]["external_ref"])
             iid = self.core.ext_refs.get(key)
@@ -451,7 +444,8 @@ class RightHemisphere:
                     inst.props = o["props"]
                 if o.get("is_agent") is not None:
                     inst.is_agent = bool(o["is_agent"])
-                if o.get("raw_name"): self.observed_labels[iid] = str(o["raw_name"])
+                if o.get("raw_name"):
+                    self.observed_labels[iid] = str(o["raw_name"])
                 bp = self.core.blueprints.get(inst.blueprint_id)
                 if bp is not None:
                     hm = self.core.match_habit_state(iid)
@@ -482,13 +476,9 @@ class RightHemisphere:
                     "coords": _o.coords.copy(), "cur_v": spd_now, "max_v": pk,
                     "props": p_copy, "last_seen_tick": self.tick,
                 }
-        # 3-ступенчатая воронка (универсально, без списков классов):
-        # Ступень 0: стабильно неподвижные не-агенты без опасных свойств -> пропускают тяжёлую физику
-        # Ступень 1: далёкие/неконфликтные -> лёгкая компенсация задержки, NeuralField раз в ~1с
-        # Ступень 2: фокус / агенты / сюрпризы / сближение -> полный цикл каждый кадр
+
         me_p = me.coords
-        stage2_iids = set()
-        stage1_iids = set()
+        stage2_iids, stage1_iids = set(), set()
         surp_map = loop_res.get("surprises") or {}
         st_ticks = getattr(self, "_static_ticks", {})
         for iid in visible_iids:
@@ -511,89 +501,132 @@ class RightHemisphere:
             else:
                 stage1_iids.add(iid)
 
+        return visible_iids, instant_l1, forked_bps, stage2_iids, st_ticks
+
+    def _run_heavy_step_pipeline(self, visible_iids: set, stage2_iids: set, loop_res: dict, st_ticks: dict):
+        surp_map = loop_res.get("surprises") or {}
+        heavy_iids = stage2_iids if len(visible_iids) > 16 else visible_iids
+        dyn_events = self.dynamometer.observe_tick(heavy_iids, self.dt) if heavy_iids else []
+        causal_events = self.ctrl.causal.step(self.tick) if (len(visible_iids) <= 64 or stage2_iids) else []
+        social_rels = self.ctrl.social.detect_relations(space=self.ctrl.space, tick=self.tick) if (len(visible_iids) <= 64) else []
+        for sr in social_rels:
+            if sr.get("type") in ("TRAJECTORY_ATTRACTOR", "COLLECTIVE_SHIFT"):
+                self.callosum.emit(P2_MANDATORY, sr["type"], sr, self.tick)
+        world_ev = self.ctrl.space.step_world_permanence(heavy_iids, tick=self.tick) if heavy_iids else []
+        if heavy_iids:
+            ac = {i: self.core.instances[i].coords.copy() for i in heavy_iids}
+            av = {i: self.core.instances[i].velocity.copy() for i in heavy_iids}
+            self.ctrl.foresight.reconcile_and_learn(self.tick, ac, av)
+
+        nf_interval = max(1, int(round(1.0 / max(self.dt, 1e-3))))
+        if len(visible_iids) <= 32 or (self.tick - self._bg_nf_last_tick) >= nf_interval or stage2_iids:
+            nf_res = self.neural_field.step_from_core(self.core, self.observed_labels, self.self_id, dt=self.dt)
+            if nf_res.get("hazards") or len(visible_iids) <= 32:
+                self._bg_nf_cache = nf_res
+                self._bg_nf_last_tick = self.tick
+        else:
+            nf_res = self._bg_nf_cache
+        self._last_surprises = loop_res.get('surprises', {})
+        for _ch_id, _p_id in nf_res['attached']:
+            if _ch_id in self.core.instances and _p_id in self.core.instances:
+                setattr(self.core.instances[_ch_id], 'carried_by', _p_id)
+        for _hz in nf_res['hazards']:
+            self.callosum.emit(P1_INTERRUPT, 'RESONANCE_HAZARD', _hz, self.tick)
+
+        _cort_items = []
+        for _ciid in list(stage2_iids)[:12]:
+            _cinst = self.core.instances.get(_ciid)
+            if _cinst is None:
+                continue
+            _clbl = self.observed_labels.get(_ciid, f"bp_{_cinst.blueprint_id}")
+            _csp = float(np.linalg.norm(_cinst.velocity))
+            self.cortical_memory.update_behavioral_vec(
+                _clbl, mass=float(_cinst.mass), speed=_csp,
+                is_agent=bool(_cinst.is_agent), static_ticks=st_ticks.get(_ciid, 0),
+                props=_cinst.props,
+            )
+            _v64 = self.cortical_memory.build_hybrid_64(_clbl, _cinst.essence)
+            _cort_items.append({
+                "iid": _ciid, "bp_id": _cinst.blueprint_id, "label": _clbl,
+                "v64": _v64, "coords": _cinst.coords,
+                "is_agent": bool(_cinst.is_agent),
+                "surprise": float(surp_map.get(_ciid, 0.0)),
+                "innate": 1.0 if any(_ciid in (h.get("a"), h.get("b")) for h in nf_res.get("hazards", ())) else 0.0,
+                "hazard_flag": bool(_cinst.props is not None and len(_cinst.props) >= 7 and max(0.0 if np.isnan(x) else float(x) for x in _cinst.props[4:7]) >= 0.45),
+            })
+        cortical_routing = self.cortical_memory.route_focus(_cort_items) if _cort_items else {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
+        act_ids = [i for i in self.core.instances if i != self.self_id and self.core.instances[i].vis_state != 3]
+        self.last_decision = self.ctrl.step_hierarchy(tick=self.tick, self_id=self.self_id, active_ids=act_ids)
+        self.last_forecast = self.ctrl.last_forecast
+        mode = self.last_decision.get("mode", "")
+        if self.last_decision.get("goal_blocked"):
+            _gtid = (self.last_decision.get("goal") or {}).get("target_id")
+            _glbl = self.observed_labels.get(_gtid, str((self.last_decision.get("goal") or {}).get("label", "goal")))
+            self.neural_field.record_action_outcome(_glbl, str(mode or "APPROACH"), succeeded=False, fail_reason="GOAL_BLOCKED_BY_HAZARD")
+            self.callosum.emit(P2_MANDATORY, "GOAL_BLOCKED_BY_HAZARD", {
+                "goal": self.last_decision.get("goal", {}).get("label"),
+                "threat_level": self.last_decision.get("threat_level"),
+                "risk_budget": self.last_decision.get("risk_budget"),
+                "blocked_by": mode,
+            }, self.tick)
+        if mode in ("SPINAL_REFLEX", "PREVENTIVE_DODGE"):
+            self.callosum.emit(P1_INTERRUPT, mode, {"action": self.last_decision.get("action")}, self.tick)
+        elif mode in ("DRIVE_HELP_ALLY", "DRIVE_SEEK_ENERGY_OR_SLEEP"):
+            self.callosum.emit(P2_MANDATORY, mode, {"reason": str(self.last_decision.get("dominant_drive"))}, self.tick)
+        elif mode.startswith("DRIVE_"):
+            self.callosum.emit(P3_DESIRABLE, mode, {"reason": str(self.last_decision.get("dominant_drive"))}, self.tick)
+        return act_ids, dyn_events, causal_events, social_rels, world_ev, nf_res, cortical_routing
+
+    def _raw_step(self, pulses: Optional[List[Union[SensoryPulse, dict]]] = None,
+             dt: Optional[float] = None, ego_yaw_rad: float = 0.0) -> dict:
+        """
+        Принимает список SensoryPulse от любых адаптеров (vision / audio / text).
+        Переводит сферическую и декартову ошибку в Sigma_xyz (ego -> world) и обновляет 3D-мир.
+        """
+        if dt is not None:
+            self.dt = dt
+            self.loop.dt = dt
+        self.tick += 1
+        self.core.tick_counter = self.tick
+        me = self.core.instances[self.self_id]
+        me.coords[1] = 0.0
+        me.velocity[1] = 0.0
+
+        scene_cut_detected = self._detect_scene_cut_step(pulses)
+        obs = self._build_step_observations(pulses, me, ego_yaw_rad)
+        self.property_memory.flush()
+        loop_res = self.loop.step(obs)
+        visible_iids, instant_l1, forked_bps, stage2_iids, st_ticks = self._process_loop_outcomes(obs, loop_res, me)
+
         if self.lightweight:
             self._last_surprises = loop_res.get("surprises", {})
             act_ids = [i for i in self.core.instances if i != self.self_id and self.core.instances[i].vis_state != 3]
-            dyn_events = []
-            causal_events = []
-            social_rels = []
-            world_ev = []
+            dyn_events, causal_events, social_rels, world_ev = [], [], [], []
             nf_res = {"focus_iids": [], "resonances": [], "hazards": [], "attached": [], "ms": 0.0}
             cortical_routing = {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
             self.last_decision = {"mode": "LIGHTWEIGHT", "action": "OBSERVE", "threat_level": 0.0}
             self.last_forecast = None
         else:
-            heavy_iids = stage2_iids if len(visible_iids) > 16 else visible_iids
-            dyn_events = self.dynamometer.observe_tick(heavy_iids, self.dt) if heavy_iids else []
-            causal_events = self.ctrl.causal.step(self.tick) if (len(visible_iids) <= 64 or stage2_iids) else []
-            social_rels = self.ctrl.social.detect_relations(space=self.ctrl.space, tick=self.tick) if (len(visible_iids) <= 64) else []
-            for sr in social_rels:
-                if sr.get("type") in ("TRAJECTORY_ATTRACTOR", "COLLECTIVE_SHIFT"):
-                    self.callosum.emit(P2_MANDATORY, sr["type"], sr, self.tick)
-            world_ev = self.ctrl.space.step_world_permanence(heavy_iids, tick=self.tick) if heavy_iids else []
-            if heavy_iids:
-                ac = {i: self.core.instances[i].coords.copy() for i in heavy_iids}
-                av = {i: self.core.instances[i].velocity.copy() for i in heavy_iids}
-                self.ctrl.foresight.reconcile_and_learn(self.tick, ac, av)
+            act_ids, dyn_events, causal_events, social_rels, world_ev, nf_res, cortical_routing = (
+                self._run_heavy_step_pipeline(visible_iids, stage2_iids, loop_res, st_ticks)
+            )
 
-            nf_interval = max(1, int(round(1.0 / max(self.dt, 1e-3))))
-            if len(visible_iids) <= 32 or (self.tick - self._bg_nf_last_tick) >= nf_interval or stage2_iids:
-                nf_res = self.neural_field.step_from_core(self.core, self.observed_labels, self.self_id, dt=self.dt)
-                if nf_res.get("hazards") or len(visible_iids) <= 32:
-                    self._bg_nf_cache = nf_res
-                    self._bg_nf_last_tick = self.tick
-            else:
-                nf_res = self._bg_nf_cache
-            self._last_surprises = loop_res.get('surprises', {})
-            for _ch_id, _p_id in nf_res['attached']:
-                if _ch_id in self.core.instances and _p_id in self.core.instances:
-                    setattr(self.core.instances[_ch_id], 'carried_by', _p_id)
-            for _hz in nf_res['hazards']:
-                self.callosum.emit(P1_INTERRUPT, 'RESONANCE_HAZARD', _hz, self.tick)
-            # 3-полочный маршрутизатор CorticalPairMemory (только по фокусу stage2_iids, <0.1 мс)
-            _cort_items = []
-            for _ciid in list(stage2_iids)[:12]:
-                _cinst = self.core.instances.get(_ciid)
-                if _cinst is None:
-                    continue
-                _clbl = self.observed_labels.get(_ciid, f"bp_{_cinst.blueprint_id}")
-                _csp = float(np.linalg.norm(_cinst.velocity))
-                self.cortical_memory.update_behavioral_vec(
-                    _clbl, mass=float(_cinst.mass), speed=_csp,
-                    is_agent=bool(_cinst.is_agent), static_ticks=st_ticks.get(_ciid, 0),
-                    props=_cinst.props,
+        if scene_cut_detected or forked_bps or world_ev or (obs and self.tick == 1):
+            snap_objs = {}
+            for _oid in visible_iids:
+                _inst = self.core.instances.get(_oid)
+                if _inst is not None and _oid != self.self_id:
+                    snap_objs[str(_oid)] = {
+                        "label": self.observed_labels.get(_oid, f"bp_{_inst.blueprint_id}"),
+                        "xyz": [round(float(x), 4) for x in _inst.coords],
+                    }
+            if snap_objs:
+                self.world_history.record_commit(
+                    scene_id=f"space_{self.current_space_id}",
+                    delta={"updated": snap_objs} if self.tick > 1 and not scene_cut_detected else {"snapshot": snap_objs},
+                    summary=f"tick={self.tick} cut={scene_cut_detected} events={len(world_ev)}",
                 )
-                _v64 = self.cortical_memory.build_hybrid_64(_clbl, _cinst.essence)
-                _cort_items.append({
-                    "iid": _ciid, "bp_id": _cinst.blueprint_id, "label": _clbl,
-                    "v64": _v64, "coords": _cinst.coords,
-                    "is_agent": bool(_cinst.is_agent),
-                    "surprise": float(surp_map.get(_ciid, 0.0)),
-                    "innate": 1.0 if any(_ciid in (h.get("a"), h.get("b")) for h in nf_res.get("hazards", ())) else 0.0,
-                    "hazard_flag": bool(_cinst.props is not None and len(_cinst.props) >= 7 and max(0.0 if np.isnan(x) else float(x) for x in _cinst.props[4:7]) >= 0.45),
-                })
-            cortical_routing = self.cortical_memory.route_focus(_cort_items) if _cort_items else {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
-            act_ids = [i for i in self.core.instances if i != self.self_id and self.core.instances[i].vis_state != 3]
-            self.last_decision = self.ctrl.step_hierarchy(tick=self.tick, self_id=self.self_id, active_ids=act_ids)
-            self.last_forecast = self.ctrl.last_forecast
-            mode = self.last_decision.get("mode", "")
-            if self.last_decision.get("goal_blocked"):
-                _gtid = (self.last_decision.get("goal") or {}).get("target_id")
-                _glbl = self.observed_labels.get(_gtid, str((self.last_decision.get("goal") or {}).get("label", "goal")))
-                self.neural_field.record_action_outcome(_glbl, str(mode or "APPROACH"), succeeded=False, fail_reason="GOAL_BLOCKED_BY_HAZARD")
-                self.callosum.emit(P2_MANDATORY, "GOAL_BLOCKED_BY_HAZARD", {
-                    "goal": self.last_decision.get("goal", {}).get("label"),
-                    "threat_level": self.last_decision.get("threat_level"),
-                    "risk_budget": self.last_decision.get("risk_budget"),
-                    "blocked_by": mode,
-                }, self.tick)
-            if mode in ("SPINAL_REFLEX", "PREVENTIVE_DODGE"):
-                self.callosum.emit(P1_INTERRUPT, mode, {"action": self.last_decision.get("action")}, self.tick)
-            elif mode in ("DRIVE_HELP_ALLY", "DRIVE_SEEK_ENERGY_OR_SLEEP"):
-                self.callosum.emit(P2_MANDATORY, mode, {"reason": str(self.last_decision.get("dominant_drive"))}, self.tick)
-            elif mode.startswith("DRIVE_"):
-                self.callosum.emit(P3_DESIRABLE, mode, {"reason": str(self.last_decision.get("dominant_drive"))}, self.tick)
-
+        self.property_memory.flush()
         return {
             "tick": self.tick,
             "decision": self.last_decision,
@@ -610,6 +643,7 @@ class RightHemisphere:
             "lod_levels": dict(self.lod_levels),
             "cortical_routing": cortical_routing,
         }
+
 
 
 
@@ -764,7 +798,14 @@ class RightHemisphere:
                     c for c in self.cortical_memory._novel_queue if c not in _batch
                 ]
         cortical_replayed = self.cortical_memory.sleep_homeostasis()
+        self.property_memory.flush()
         self.core.save_now()
+        self.property_memory.flush()
+        self.world_history.prune(
+            delta_ttl_sec=self.db_config.delta_ttl_sec,
+            max_commits_per_scene=self.db_config.max_commits_per_scene,
+        )
+        self.property_memory.prune_stale(ttl_sec=self.db_config.unconfirmed_ttl_sec)
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
                 "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed, "cortical_batch_reviewed": cortical_batch_reviewed}
@@ -787,6 +828,7 @@ class RightHemisphere:
         zone: str = "local",
     ) -> int:
         """Регистрирует комнату в hippocampus_map (DINOv2 + объекты), physics_map и property_memory."""
+        self.property_memory.flush()
         sid = self.hippocampus.register_place_from_scene_graph(
             name=room_name,
             objects=objects,
@@ -838,10 +880,18 @@ class RightHemisphere:
                 else:
                     oid = str(bp.get("obj_id", bp.get("id", "")))
                     self.property_memory.teach_instance(oid, cls, key, val, lod=lod)
+        self.property_memory.flush()
+        if objects:
+            self.world_history.record_commit(
+                scene_id=f'space_{int(sid)}',
+                delta={'snapshot': {str(o.get('id', i)): {'label': str(o.get('label', 'unknown')), 'xyz': list(o.get('xyz', o.get('pos', [0.0, 0.0, 0.0])))} for i, o in enumerate(objects)}},
+                summary=f'register_room {room_name} (n={len(objects)})',
+            )
         return sid
 
     def recognize_current_room(self, objects_or_vec, min_sim: float = 0.55) -> Optional[dict]:
         """Узнаёт текущую комнату по DINOv2-отпечаткам (или fallback) и переключает активный узел."""
+        self.property_memory.flush()
         hit = self.hippocampus.recognize_place_visual(objects_or_vec, min_sim=min_sim)
         if hit is None:
             return None
@@ -866,6 +916,7 @@ class RightHemisphere:
         подгружает физические отклонения через physics_map.preload и упреждающе подгружает L2-свойства
         объектов в ближайших lookahead_hops узлах впереди по маршруту через property_memory.prefetch_for_route.
         """
+        self.property_memory.flush()
         s_id = self.hippocampus.resolve_space_id(from_room)
         g_id = self.hippocampus.resolve_space_id(to_room)
         if s_id is None or g_id is None:
@@ -937,6 +988,7 @@ class RightHemisphere:
         Шаг вдоль маршрута: сдвигает скользящее окно упреждения на следующие lookahead_hops узлов
         и освобождает пройденные далёкие узлы из ОЗУ и кеша упреждения.
         """
+        self.property_memory.flush()
         cur_id = self.hippocampus.resolve_space_id(current_room)
         route_ids = [self.hippocampus.resolve_space_id(r) for r in route]
         route_ids = [r for r in route_ids if r is not None]
@@ -995,7 +1047,32 @@ class RightHemisphere:
         }
 
 
+
+    def _record_scene_load_commit(self, meta: dict, space_id: int = 1) -> dict:
+        objs = {}
+        for o in getattr(self.mental_workspace, "_scene_objects", []):
+            objs[str(o.get("id"))] = {
+                "label": str(o.get("label", "unknown")),
+                "xyz": [round(float(x), 4) for x in o.get("pos", [0.0, 0.0, 0.0])],
+            }
+        if objs:
+            self.world_history.record_commit(
+                scene_id=f"space_{int(space_id)}",
+                delta={"snapshot": objs},
+                summary=f"load_scene_graph loaded={len(objs)}",
+            )
+        return meta
+
+    def diff(self, t1, t2, scene_id: Optional[str] = None) -> dict:
+        """Компактная дельта изменений 3D-мира между двумя коммитами или метками времени."""
+        return self.world_history.diff(t1, t2, scene_id=scene_id)
+
+    def checkout_at(self, commit_id_or_ts, scene_id: Optional[str] = None) -> dict:
+        """Восстановление неизменяемого среза 3D-карты на прошлый момент без мутации текущего состояния."""
+        return self.world_history.checkout_at(commit_id_or_ts, scene_id=scene_id)
+
     def close(self):
+        self.property_memory.flush()
         if getattr(self, "cortical_memory", None) is not None:
             try:
                 self.cortical_memory.flush()

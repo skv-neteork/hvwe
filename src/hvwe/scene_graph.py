@@ -11,6 +11,7 @@
 """
 import math
 import sqlite3
+from .world_history import enable_wal
 from collections import deque
 from typing import Dict, Iterable, Optional, Set, Tuple
 
@@ -35,6 +36,7 @@ class ThreadGraph:
         self.path, self.db = path, None
         if path:
             self.db = sqlite3.connect(path, timeout=30.0)
+            enable_wal(self.db)
             self.db.execute("CREATE TABLE IF NOT EXISTS thread_links (la TEXT, lb TEXT, strength REAL, n INTEGER, PRIMARY KEY (la, lb))")
             for la, lb, s, n in self.db.execute("SELECT la, lb, strength, n FROM thread_links"):
                 self.pair[(la, lb)] = (s, n)

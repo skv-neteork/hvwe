@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Tuple
 from collections import deque
 import sqlite3
+from .world_history import enable_wal
 import json
 import time
 import numpy as np
@@ -119,6 +120,7 @@ class HierarchicalVectorWorldEngine:
                  default_blueprints: Optional[List[Blueprint]] = None):
         self.db_path = db_path
         self.db = sqlite3.connect(db_path, timeout=30.0)
+        enable_wal(self.db)
         self.db.execute('PRAGMA journal_mode=WAL;'); self.db.execute('PRAGMA synchronous=NORMAL;')
 
         self.blueprints: Dict[int, Blueprint] = {}

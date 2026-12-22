@@ -12,6 +12,7 @@
 import json
 import math
 import sqlite3
+from .world_history import enable_wal
 from typing import Dict, Optional
 
 import numpy as np
@@ -100,6 +101,7 @@ class StaticnessModel:
         self.path, self.db = path, None
         if path:
             self.db = sqlite3.connect(path, timeout=30.0)
+            enable_wal(self.db)
             self.db.execute("CREATE TABLE IF NOT EXISTS static_classes (label TEXT PRIMARY KEY, alpha REAL, beta REAL, llr REAL,"
                             " conf INTEGER, miss INTEGER, data_llr REAL, src TEXT, props TEXT, reviewed INTEGER)")
             for lb, a, b, llr, cf, ms, dl, src, pr, rv in self.db.execute("SELECT * FROM static_classes"):
