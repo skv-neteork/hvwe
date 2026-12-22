@@ -279,6 +279,93 @@ def _to_xyz(pt: Any, default_y: float = 0.0) -> np.ndarray:
     raise ValueError(f"Expected 2D or 3D point, got shape {arr.shape}")
 
 
+
+def _obb_aabb_clearance_xz(
+    cx: float,
+    cz: float,
+    hx: float,
+    hz: float,
+    yaw_rad: float,
+    ox: float,
+    oz: float,
+    ohx: float,
+    ohz: float,
+) -> float:
+    """Точный 2D SAT signed clearance между OBB (cx, cz, hx, hz, yaw_rad) и AABB (ox, oz, ohx, ohz)."""
+    dx = cx - ox
+    dz = cz - oz
+    c = math.cos(yaw_rad)
+    s = math.sin(yaw_rad)
+    ac, as_ = abs(c), abs(s)
+    sep_wx = abs(dx) - (ohx + hx * ac + hz * as_)
+    sep_wz = abs(dz) - (ohz + hx * as_ + hz * ac)
+    sep_ox = abs(dx * c + dz * s) - (hx + ohx * ac + ohz * as_)
+    sep_oz = abs(-dx * s + dz * c) - (hz + ohx * as_ + ohz * ac)
+    return max(sep_wx, sep_wz, sep_ox, sep_oz)
+
+
+def _segment_obb_aabb_min_clearance_xz(
+    start_xyz: np.ndarray,
+    goal_xyz: np.ndarray,
+    hx: float,
+    hz: float,
+    yaw_rad: float,
+    ox: float,
+    oz: float,
+    ohx: float,
+    ohz: float,
+) -> float:
+    """Минимальный 2D SAT просвет вдоль отрезка start -> goal для повёрнутого OBB."""
+    if abs(yaw_rad) < 1e-9:
+        return _segment_aabb_min_clearance_xz(start_xyz, goal_xyz, hx, hz, ox, oz, ohx, ohz)
+    sx, sz = float(start_xyz[0]), float(start_xyz[2])
+    gx, gz = float(goal_xyz[0]), float(goal_xyz[2])
+    dist = math.hypot(gx - sx, gz - sz)
+    n_samples = max(5, min(256, int(math.ceil(dist / max(0.08, min(hx, hz)))) + 1))
+    min_clr = float("inf")
+    dx_s, dz_s = gx - sx, gz - sz
+    for i in range(n_samples):
+        t = i / max(1, n_samples - 1)
+        clr = _obb_aabb_clearance_xz(sx + t * dx_s, sz + t * dz_s, hx, hz, yaw_rad, ox, oz, ohx, ohz)
+        if clr < min_clr:
+            min_clr = clr
+            if min_clr < -1e-6:
+                return min_clr
+    return min_clr
+
+
+def _mark_obb_aabb_grid_mask(
+    mask: np.ndarray,
+    xs: np.ndarray,
+    zs: np.ndarray,
+    hx: float,
+    hz: float,
+    yaw_rad: float,
+    obstacles: List[Dict[str, Any]],
+) -> None:
+    """Помечает на 2D-сетке (xs, zs) все центры OBB, пересекающие препятствия по 2D SAT."""
+    c = math.cos(yaw_rad)
+    s = math.sin(yaw_rad)
+    ac, as_ = abs(c), abs(s)
+    rx = hx * ac + hz * as_
+    rz = hx * as_ + hz * ac
+    for obj in obstacles:
+        ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
+        ohx, ohz = float(obj["half_extents"][0]), float(obj["half_extents"][2])
+        ix_idx = np.where(np.abs(xs - ox) < (ohx + rx))[0]
+        iz_idx = np.where(np.abs(zs - oz) < (ohz + rz))[0]
+        if ix_idx.size == 0 or iz_idx.size == 0:
+            continue
+        dx = xs[ix_idx][:, None] - ox
+        dz = zs[iz_idx][None, :] - oz
+        sep_wx = np.abs(dx) - (ohx + rx)
+        sep_wz = np.abs(dz) - (ohz + rz)
+        sep_ox = np.abs(dx * c + dz * s) - (hx + ohx * ac + ohz * as_)
+        sep_oz = np.abs(-dx * s + dz * c) - (hz + ohx * as_ + ohz * ac)
+        hit = (sep_wx < 0.0) & (sep_wz < 0.0) & (sep_ox < 0.0) & (sep_oz < 0.0)
+        mask[np.ix_(ix_idx, iz_idx)] |= hit
+
+
 class MentalWorkspace:
     """
     Единое мысленное рабочее поле Правого полушария:
@@ -542,6 +629,7 @@ class MentalWorkspace:
         hard_obs: List[Dict[str, Any]],
         movable_obs: List[Dict[str, Any]],
         passable_obs: List[Dict[str, Any]],
+        yaw_rad: float = 0.0,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], float, bool]:
         direct_collisions: List[Dict[str, Any]] = []
         direct_movable: List[Dict[str, Any]] = []
@@ -549,8 +637,8 @@ class MentalWorkspace:
         direct_min_clr = float("inf")
 
         for obj in hard_obs:
-            clr = _segment_aabb_min_clearance_xz(
-                start_xyz, goal_xyz, hx, hz,
+            clr = _segment_obb_aabb_min_clearance_xz(
+                start_xyz, goal_xyz, hx, hz, yaw_rad,
                 float(obj["pos"][0]), float(obj["pos"][2]),
                 float(obj["half_extents"][0]), float(obj["half_extents"][2]),
             )
@@ -563,8 +651,8 @@ class MentalWorkspace:
                 })
 
         for obj in movable_obs:
-            clr = _segment_aabb_min_clearance_xz(
-                start_xyz, goal_xyz, hx, hz,
+            clr = _segment_obb_aabb_min_clearance_xz(
+                start_xyz, goal_xyz, hx, hz, yaw_rad,
                 float(obj["pos"][0]), float(obj["pos"][2]),
                 float(obj["half_extents"][0]), float(obj["half_extents"][2]),
             )
@@ -575,8 +663,8 @@ class MentalWorkspace:
                 })
 
         for obj in passable_obs:
-            clr = _segment_aabb_min_clearance_xz(
-                start_xyz, goal_xyz, hx, hz,
+            clr = _segment_obb_aabb_min_clearance_xz(
+                start_xyz, goal_xyz, hx, hz, yaw_rad,
                 float(obj["pos"][0]), float(obj["pos"][2]),
                 float(obj["half_extents"][0]), float(obj["half_extents"][2]),
             )
@@ -600,6 +688,7 @@ class MentalWorkspace:
         passable_obs: List[Dict[str, Any]],
         passed_passable: List[str],
         default_min_clr: float,
+        yaw_rad: float = 0.0,
     ) -> Tuple[List[List[float]], bool, float, List[Dict[str, Any]], List[str]]:
         if self._scene_bounds is not None:
             bmin = np.minimum(self._scene_bounds[0], np.minimum(start_xyz, goal_xyz))
@@ -622,20 +711,10 @@ class MentalWorkspace:
         zs = np.linspace(z_min, z_max, nz, dtype=np.float64)
 
         blocked = np.zeros((nx, nz), dtype=bool)
-        for obj in hard_obs:
-            ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
-            ehx, ehz = float(obj["half_extents"][0]) + hx, float(obj["half_extents"][2]) + hz
-            ix_mask, iz_mask = np.abs(xs - ox) < ehx, np.abs(zs - oz) < ehz
-            if np.any(ix_mask) and np.any(iz_mask):
-                blocked[np.ix_(ix_mask, iz_mask)] = True
+        _mark_obb_aabb_grid_mask(blocked, xs, zs, hx, hz, yaw_rad, hard_obs)
 
         push_mask = np.zeros((nx, nz), dtype=bool)
-        for obj in movable_obs:
-            ox, oz = float(obj["pos"][0]), float(obj["pos"][2])
-            ehx, ehz = float(obj["half_extents"][0]) + hx, float(obj["half_extents"][2]) + hz
-            ix_mask, iz_mask = np.abs(xs - ox) < ehx, np.abs(zs - oz) < ehz
-            if np.any(ix_mask) and np.any(iz_mask):
-                push_mask[np.ix_(ix_mask, iz_mask)] = True
+        _mark_obb_aabb_grid_mask(push_mask, xs, zs, hx, hz, yaw_rad, movable_obs)
 
         sx = int(np.clip(round((start_xyz[0] - x_min) / max(1e-9, step_x)), 0, nx - 1))
         sz = int(np.clip(round((start_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
@@ -643,16 +722,16 @@ class MentalWorkspace:
         gz = int(np.clip(round((goal_xyz[2] - z_min) / max(1e-9, step_z)), 0, nz - 1))
 
         start_hard_blocked = any(
-            _point_to_aabb_clearance_xz(
-                float(start_xyz[0]), float(start_xyz[2]), hx, hz,
+            _obb_aabb_clearance_xz(
+                float(start_xyz[0]), float(start_xyz[2]), hx, hz, yaw_rad,
                 float(o["pos"][0]), float(o["pos"][2]),
                 float(o["half_extents"][0]), float(o["half_extents"][2]),
             ) < 0.0
             for o in hard_obs
         )
         goal_hard_blocked = any(
-            _point_to_aabb_clearance_xz(
-                float(goal_xyz[0]), float(goal_xyz[2]), hx, hz,
+            _obb_aabb_clearance_xz(
+                float(goal_xyz[0]), float(goal_xyz[2]), hx, hz, yaw_rad,
                 float(o["pos"][0]), float(o["pos"][2]),
                 float(o["half_extents"][0]), float(o["half_extents"][2]),
             ) < 0.0
@@ -726,16 +805,16 @@ class MentalWorkspace:
         seen_pass: set = set(passed_passable)
         for p in raw_pts:
             for obj in hard_obs:
-                clr = _point_to_aabb_clearance_xz(
-                    float(p[0]), float(p[2]), hx, hz,
+                clr = _obb_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz, yaw_rad,
                     float(obj["pos"][0]), float(obj["pos"][2]),
                     float(obj["half_extents"][0]), float(obj["half_extents"][2]),
                 )
                 if clr < min_path_clr:
                     min_path_clr = clr
             for obj in movable_obs:
-                clr = _point_to_aabb_clearance_xz(
-                    float(p[0]), float(p[2]), hx, hz,
+                clr = _obb_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz, yaw_rad,
                     float(obj["pos"][0]), float(obj["pos"][2]),
                     float(obj["half_extents"][0]), float(obj["half_extents"][2]),
                 )
@@ -747,8 +826,8 @@ class MentalWorkspace:
                             "clearance_m": round(clr, 4), "movable": True, "can_push": True,
                         }
             for obj in passable_obs:
-                clr = _point_to_aabb_clearance_xz(
-                    float(p[0]), float(p[2]), hx, hz,
+                clr = _obb_aabb_clearance_xz(
+                    float(p[0]), float(p[2]), hx, hz, yaw_rad,
                     float(obj["pos"][0]), float(obj["pos"][2]),
                     float(obj["half_extents"][0]), float(obj["half_extents"][2]),
                 )
@@ -810,33 +889,46 @@ class MentalWorkspace:
             })
         return path_len, min_mu, slip_risk, bottlenecks
 
-    def _plan_scene_footprint_path(
+    def _plan_scene_footprint_path_single_yaw(
         self,
         start_xyz: np.ndarray,
         goal_xyz: np.ndarray,
-        footprint_hx: float,
-        footprint_hz: float,
-        height_m: Optional[float] = None,
-        grid_step_m: Optional[float] = None,
-        allow_push_movable: bool = True,
-        space_id: Optional[int] = None,
-        slope_deg: float = 0.0,
-        cargo_mass_kg: float = 0.0,
+        hx: float,
+        hz: float,
+        yaw_deg: float,
+        hard_obs: List[Dict[str, Any]],
+        movable_obs: List[Dict[str, Any]],
+        passable_obs: List[Dict[str, Any]],
+        grid_step_m: Optional[float],
+        space_id: Optional[int],
+        slope_deg: float,
+        cargo_mass_kg: float,
+        t0: float,
     ) -> Dict[str, Any]:
-        """Детерминированный A* проход/пронос XZ-отпечатка (2*hx x 2*hz) через реальные 3D AABB сцены."""
-        t0 = time.perf_counter()
-        self._refresh_scene_properties()
-        hx = max(1e-4, float(footprint_hx))
-        hz = max(1e-4, float(footprint_hz))
-
-        hard_obs, movable_obs, passable_obs = self._classify_scene_obstacles(
-            start_xyz, goal_xyz, height_m, allow_push_movable
-        )
+        yaw_rad = math.radians(float(yaw_deg))
         direct_collisions, direct_movable, passed_passable, direct_min_clr, direct_clear = self._check_direct_segment(
-            start_xyz, goal_xyz, hx, hz, hard_obs, movable_obs, passable_obs
+            start_xyz, goal_xyz, hx, hz, hard_obs, movable_obs, passable_obs, yaw_rad=yaw_rad
         )
         straight_dist = float(math.hypot(goal_xyz[0] - start_xyz[0], goal_xyz[2] - start_xyz[2]))
         default_min_clr = direct_min_clr if math.isfinite(direct_min_clr) else 999.0
+
+        # Re-check the straight segment with 2D SAT before accepting it. A colliding
+        # direct path must fall through to A* detour instead of returning path_found=True.
+        if direct_clear and hard_obs:
+            for i in range(0, 33):
+                t = i / 32.0
+                sx_p = float(start_xyz[0]) + t * (float(goal_xyz[0]) - float(start_xyz[0]))
+                sz_p = float(start_xyz[2]) + t * (float(goal_xyz[2]) - float(start_xyz[2]))
+                if any(
+                    _obb_aabb_clearance_xz(
+                        sx_p, sz_p, hx, hz, yaw_rad,
+                        float(o["pos"][0]), float(o["pos"][2]),
+                        float(o["half_extents"][0]), float(o["half_extents"][2]),
+                    ) < 0.0
+                    for o in hard_obs
+                ):
+                    direct_clear = False
+                    break
 
         if direct_clear:
             n_pts = max(2, min(20, int(math.ceil(straight_dist / max(0.05, min(hx, hz)))) + 1))
@@ -854,19 +946,47 @@ class MentalWorkspace:
             path_xyz, path_found, min_path_clr, pushable_used, passed_passable = self._run_astar_detour(
                 start_xyz, goal_xyz, hx, hz, grid_step_m,
                 hard_obs, movable_obs, passable_obs, passed_passable, default_min_clr,
+                yaw_rad=yaw_rad,
             )
 
         path_len, min_mu, slip_risk, bottlenecks = self._evaluate_path_physics(
             start_xyz, goal_xyz, path_xyz, path_found, direct_min_clr, direct_collisions,
             space_id, slope_deg, cargo_mass_kg,
         )
-        feasible = bool(path_found and not slip_risk)
-        detour_ratio = (path_len / straight_dist) if (path_found and straight_dist > 1e-6) else (1.0 if path_found else 0.0)
+        # Строгая 2D SAT-проверка по точкам пути: если на какой-то точке OBB пересекает hard_obs,
+        # маршрут для данного yaw невозможен (независимо от того, как устроен проём).
+        if path_found and hard_obs:
+            for p in path_xyz:
+                px, pz = float(p[0]), float(p[2])
+                for o in hard_obs:
+                    clr = _obb_aabb_clearance_xz(
+                        px, pz, hx, hz, yaw_rad,
+                        float(o["pos"][0]), float(o["pos"][2]),
+                        float(o["half_extents"][0]), float(o["half_extents"][2]),
+                    )
+                    if clr < 0.0:
+                        path_found = False
+                        bottlenecks.append({
+                            "issue": "OBB_COLLISION",
+                            "obj_id": o["id"],
+                            "clearance_m": round(clr, 4),
+                        })
+                        break
+                if not path_found:
+                    break
+
+
+        detour_ratio = (
+            (path_len / straight_dist)
+            if (path_found and straight_dist > 1e-6)
+            else (1.0 if path_found else 0.0)
+        )
 
         return {
-            "feasible": feasible,
+            "feasible": bool(path_found and not slip_risk and min_path_clr >= -1e-6 and not any(b.get("issue") == "OBB_COLLISION" for b in bottlenecks)),
             "path_found": path_found,
             "direct_clear": direct_clear,
+            "chosen_yaw_deg": float(yaw_deg),
             "min_clearance_m": round(float(min_path_clr if path_found else (direct_min_clr if math.isfinite(direct_min_clr) else -1.0)), 4),
             "direct_clearance_m": round(float(direct_min_clr if math.isfinite(direct_min_clr) else 999.0), 4),
             "path_xyz": path_xyz,
@@ -883,6 +1003,59 @@ class MentalWorkspace:
             "bottlenecks": bottlenecks,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def _plan_scene_footprint_path(
+        self,
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        footprint_hx: float,
+        footprint_hz: float,
+        height_m: Optional[float] = None,
+        grid_step_m: Optional[float] = None,
+        allow_push_movable: bool = True,
+        space_id: Optional[int] = None,
+        slope_deg: float = 0.0,
+        cargo_mass_kg: float = 0.0,
+        obb_angles_deg: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        """Детерминированный A* проход/пронос 2D OBB (2*hx x 2*hz, yaw) через реальные 3D AABB сцены."""
+        t0 = time.perf_counter()
+        self._refresh_scene_properties()
+        hx = max(1e-4, float(footprint_hx))
+        hz = max(1e-4, float(footprint_hz))
+
+        hard_obs, movable_obs, passable_obs = self._classify_scene_obstacles(
+            start_xyz, goal_xyz, height_m, allow_push_movable
+        )
+
+        if obb_angles_deg is not None:
+            angles = [float(a) for a in obb_angles_deg]
+        elif abs(hx - hz) > 1e-4:
+            angles = [0.0, 90.0, 45.0, 135.0]
+        else:
+            angles = [0.0]
+
+        best_res: Optional[Dict[str, Any]] = None
+        for yaw_deg in angles:
+            res = self._plan_scene_footprint_path_single_yaw(
+                start_xyz, goal_xyz, hx, hz, yaw_deg,
+                hard_obs, movable_obs, passable_obs,
+                grid_step_m, space_id, slope_deg, cargo_mass_kg, t0,
+            )
+            if best_res is None:
+                best_res = res
+            if res["feasible"]:
+                if not best_res["feasible"] or (res["direct_clear"] and not best_res["direct_clear"]) or res["path_length_m"] < best_res["path_length_m"]:
+                    best_res = res
+                if res["direct_clear"]:
+                    break
+            elif not best_res["feasible"] and res["min_clearance_m"] > best_res["min_clearance_m"]:
+                best_res = res
+
+        assert best_res is not None
+        best_res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return best_res
+
 
 
     def imagine_scene_walk(
@@ -976,7 +1149,7 @@ class MentalWorkspace:
                 cargo_mass_kg=cargo_mass_kg,
             )
             trials.append((orient_name, yaw_deg, rots, res))
-            if res["path_found"] and best_pass is None:
+            if res["path_found"] and bool(res.get("feasible", True)) and best_pass is None:
                 best_pass = (orient_name, yaw_deg, rots, res)
                 if orient_name == "STRAIGHT":
                     break
@@ -985,15 +1158,25 @@ class MentalWorkspace:
 
         if best_pass is not None:
             orient_name, yaw_deg, rots, res = best_pass
-            straight_passed = (orient_name == "STRAIGHT")
+            chosen_yaw = float(res.get("chosen_yaw_deg") or 0.0)
+            effective_yaw = int(round((yaw_deg + chosen_yaw) % 180))
+            fits_straight = (orient_name == "STRAIGHT" and abs(chosen_yaw) < 1e-3)
+            rotation_required = not fits_straight
+            rotations_required = int(rots) + (1 if abs(chosen_yaw) >= 1e-3 else 0)
+            best_orientation = (
+                "YAW_90"
+                if (orient_name == "STRAIGHT" and effective_yaw == 90)
+                else (orient_name if abs(chosen_yaw) < 1e-3 else f"{orient_name}_YAW_{effective_yaw}")
+            )
             return {
+                "chosen_yaw_deg": chosen_yaw,
                 "can_pass": bool(res["feasible"]),
                 "path_found": True,
-                "fits_straight": straight_passed,
-                "rotation_required": not straight_passed,
-                "rotations_required": int(rots),
-                "best_orientation": orient_name,
-                "yaw_deg": int(yaw_deg),
+                "fits_straight": fits_straight,
+                "rotation_required": rotation_required,
+                "rotations_required": rotations_required,
+                "best_orientation": best_orientation,
+                "yaw_deg": effective_yaw,
                 "clearance_m": res["min_clearance_m"],
                 "min_clearance_m": res["min_clearance_m"],
                 "path_xyz": res["path_xyz"],
@@ -1046,6 +1229,7 @@ class MentalWorkspace:
             "rotations_required": 0,
             "best_orientation": None,
             "yaw_deg": 0,
+            "chosen_yaw_deg": None,
             "clearance_m": round(clr_val, 4),
             "min_clearance_m": round(clr_val, 4),
             "blocking_obj_id": primary_blocker["obj_id"] if primary_blocker else None,
