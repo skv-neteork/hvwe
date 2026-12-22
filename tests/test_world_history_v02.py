@@ -1,5 +1,6 @@
 """Tests for HVWE v0.2 Epic 1: SQLite WAL, world_commits (diff/checkout_at), TTL pruning, batch flush."""
 import sqlite3
+import time
 import pytest
 
 from hvwe.property_memory import PropertyMemory
@@ -183,4 +184,77 @@ def test_right_hemisphere_e2e_world_commits_and_consolidation(tmp_path):
         brain.sleep_consolidate()
     finally:
         brain.close()
+        brain.close()
+
+
+def test_register_room_then_step_uses_wall_clock_commit_order(tmp_path):
+    """register_room + step() must share wall-clock timestamps so replay and prune stay chronological."""
+    db_file = str(tmp_path / "world.hvwe.db")
+    brain = RightHemisphere(memory_path=db_file, lightweight=True)
+    try:
+        t_before = time.time()
+        sid = brain.register_room_from_scene_graph(
+            "lab",
+            [
+                {"id": "desk_1", "label": "desk", "xyz": [1.0, 0.0, 2.0]},
+                {"id": "lamp_1", "label": "lamp", "xyz": [1.2, 0.8, 2.1]},
+            ],
+            space_id=1,
+        )
+        assert sid == 1
+        scene_id = f"space_{sid}"
+
+        brain.step([
+            {"external_ref": 1, "name": "chair", "local_coords": [0.4, 0.0, 1.5]},
+            {"external_ref": 2, "name": "table", "local_coords": [1.6, 0.0, 2.4]},
+        ])
+        t_after = time.time()
+
+        rows = brain.property_memory.conn.execute(
+            "SELECT commit_id, timestamp, summary FROM world_commits "
+            "WHERE scene_id = ? ORDER BY timestamp ASC, rowid ASC",
+            (scene_id,),
+        ).fetchall()
+        assert len(rows) >= 2
+
+        room_cid, room_ts, room_summary = rows[0]
+        step_cid, step_ts, step_summary = rows[-1]
+        assert "register_room" in room_summary
+        assert "tick=" in step_summary
+        assert t_before <= float(room_ts) <= float(step_ts) <= t_after + 1.0
+        assert float(room_ts) > 1.0e9
+        assert float(step_ts) > 1.0e9
+
+        snap_room = brain.checkout_at(room_cid, scene_id=scene_id)
+        snap_step = brain.checkout_at(step_cid, scene_id=scene_id)
+        assert snap_room["commits_replayed"] == 1
+        assert snap_step["commits_replayed"] == len(rows)
+        assert set(snap_room["objects"].keys()) == {"desk_1", "lamp_1"}
+        assert len(snap_step["objects"]) >= 2
+
+        delta = brain.diff(room_cid, step_cid, scene_id=scene_id)
+        assert delta["from_commit"] == room_cid
+        assert delta["to_commit"] == step_cid
+        assert delta["n_changes"] >= 1
+
+        before_prune = brain.property_memory.conn.execute(
+            "SELECT COUNT(*) FROM world_commits WHERE scene_id = ?",
+            (scene_id,),
+        ).fetchone()[0]
+        prune_res = brain.world_history.prune()
+        after_ids = {
+            r[0]
+            for r in brain.property_memory.conn.execute(
+                "SELECT commit_id FROM world_commits WHERE scene_id = ?",
+                (scene_id,),
+            ).fetchall()
+        }
+        assert prune_res["deleted_ttl"] == 0
+        assert room_cid in after_ids
+        assert step_cid in after_ids
+        assert len(after_ids) == before_prune
+        snap_after_prune = brain.checkout_at(step_cid, scene_id=scene_id)
+        assert snap_after_prune["commit_id"] == step_cid
+        assert snap_after_prune["objects"] == snap_step["objects"]
+    finally:
         brain.close()

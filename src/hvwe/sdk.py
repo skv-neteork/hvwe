@@ -625,7 +625,6 @@ class RightHemisphere:
                     scene_id=f"space_{self.current_space_id}",
                     delta={"updated": snap_objs} if self.tick > 1 and not scene_cut_detected else {"snapshot": snap_objs},
                     summary=f"tick={self.tick} cut={scene_cut_detected} events={len(world_ev)}",
-                    timestamp=float(self.tick),
                 )
         self.property_memory.flush()
         return {
