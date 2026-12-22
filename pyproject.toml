@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hvwe"
+version = "0.1.0"
+description = "Hierarchical Vector World Engine — pure-CPU 3D spatial world model and right-hemisphere coprocessor for LLM agents"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+viz = [
+    "matplotlib>=3.7.0",
+]
+dev = [
+    "pytest>=7.0",
+]
+sim = [
+    "pybullet>=3.2.5",
+]
+vision = [
+    "torch>=2.0.0",
+    "ultralytics>=8.0.0",
+    "transformers>=4.35.0",
+    "opencv-python-headless>=4.8.0",
+    "pillow>=10.0.0",
+]
+audio = [
+    "scipy>=1.10.0",
+]
+mcp = [
+    "mcp>=1.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,41 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Model weights & checkpoints
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+weights/
+checkpoints/
+
+# Local databases & runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Raw video, point clouds & large binary captures
+*.mov
+*.mp4
+*.avi
+*.ply
+*.npz
+
+# Virtual environments & IDE
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store

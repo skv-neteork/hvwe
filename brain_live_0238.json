@@ -1,0 +1,950 @@
+{
+  "video": "/content/drive/MyDrive/видео для обучения /IMG_0238.MOV",
+  "scene_graph_path": "/workspace/hvwe_clean_v2/scene_out_0238/scene_graph.json",
+  "n_frames": 30,
+  "duration_s": 14.57,
+  "fps": 2.0,
+  "raw_observations": 159,
+  "scene_extent": 1.202,
+  "merge_radius": 0.0962,
+  "anchor_window_frames": 8,
+  "anchor_window_end_s": 3.5,
+  "baseline_anchors": [
+    {
+      "id": 1,
+      "label": "chair",
+      "xyz": [
+        -0.30684998631477356,
+        -0.20389999449253082,
+        0.577750027179718
+      ],
+      "size": [
+        0.11729999631643295,
+        0.16009999811649323,
+        0.1425500065088272
+      ],
+      "n_obs": 8,
+      "med_residual": 0.01095,
+      "max_residual": 0.02643,
+      "alt_labels": [],
+      "merged_count": 1
+    },
+    {
+      "id": 2,
+      "label": "bed",
+      "xyz": [
+        -0.2992999851703644,
+        -0.03680000081658363,
+        0.7148000001907349
+      ],
+      "size": [
+        0.2358500063419342,
+        0.13259999454021454,
+        0.15449999272823334
+      ],
+      "n_obs": 8,
+      "med_residual": 0.02676,
+      "max_residual": 0.06131,
+      "alt_labels": [],
+      "merged_count": 1
+    },
+    {
+      "id": 3,
+      "label": "cabinet",
+      "xyz": [
+        0.1274999976158142,
+        -0.03779999911785126,
+        0.8554999828338623
+      ],
+      "size": [
+        0.0551999993622303,
+        0.10565000027418137,
+        0.05290000140666962
+      ],
+      "n_obs": 14,
+      "med_residual": 0.00702,
+      "max_residual": 0.01733,
+      "alt_labels": [
+        "shelf"
+      ],
+      "merged_count": 2
+    },
+    {
+      "id": 4,
+      "label": "desk",
+      "xyz": [
+        0.1185000017285347,
+        -0.14000000059604645,
+        0.32109999656677246
+      ],
+      "size": [
+        0.09290000051259995,
+        0.039900001138448715,
+        0.039500001817941666
+      ],
+      "n_obs": 7,
+      "med_residual": 0.04036,
+      "max_residual": 0.07789,
+      "alt_labels": [],
+      "merged_count": 1
+    },
+    {
+      "id": 5,
+      "label": "cabinet",
+      "xyz": [
+        -0.7256500124931335,
+        0.055649999529123306,
+        0.6202499866485596
+      ],
+      "size": [
+        0.04259999841451645,
+        0.24985000491142273,
+        0.1424500048160553
+      ],
+      "n_obs": 8,
+      "med_residual": 0.05656,
+      "max_residual": 0.08624,
+      "alt_labels": [
+        "shelf"
+      ],
+      "merged_count": 2
+    },
+    {
+      "id": 6,
+      "label": "trash can",
+      "xyz": [
+        -0.5266500115394592,
+        -0.16785000264644623,
+        0.5799499750137329
+      ],
+      "size": [
+        0.031849998980760574,
+        0.1295499950647354,
+        0.07935000211000443
+      ],
+      "n_obs": 2,
+      "med_residual": 0.00798,
+      "max_residual": 0.00798,
+      "alt_labels": [],
+      "merged_count": 1
+    }
+  ],
+  "calibration": {
+    "scene_scale": 0.3005,
+    "noise_quantile": 0.9,
+    "p_quantile": 0.067938,
+    "noise_floor": 0.169845,
+    "extent_floor": 0.19232,
+    "displacement_thresh": 0.19232,
+    "hazard_dist_vggt": 0.2705,
+    "hazard_min_speed_vggt_per_s": 0.0751
+  },
+  "timing_ms": {
+    "step_median_ms": 3.649,
+    "step_mean_ms": 3.631,
+    "predict_horizon_median_ms": 0.53,
+    "predict_horizon_mean_ms": 0.532
+  },
+  "llm_summary": {
+    "total_frames": 30,
+    "monitored_frames": 22,
+    "llm_calls": 4,
+    "suppressed_glitches": 2,
+    "events": [
+      {
+        "frame_idx": 20,
+        "time_s": 10.003,
+        "tokens": 70,
+        "delta": {
+          "mode": "familiar_delta",
+          "t": 20,
+          "ego": [
+            -0.11,
+            0.0,
+            0.41
+          ],
+          "known_n": 6,
+          "deltas": [
+            {
+              "kind": "NEW_OBJECT",
+              "ref": 1011,
+              "label": "refrigerator",
+              "xyz": [
+                0.17,
+                -0.07,
+                0.51
+              ],
+              "dist_m": 0.3
+            }
+          ]
+        },
+        "raw_events": [
+          {
+            "kind": "NEW_OBJECT",
+            "ref": 1011,
+            "label": "refrigerator",
+            "shift_m": null
+          }
+        ]
+      },
+      {
+        "frame_idx": 21,
+        "time_s": 10.504,
+        "tokens": 70,
+        "delta": {
+          "mode": "familiar_delta",
+          "t": 21,
+          "ego": [
+            -0.06,
+            0.0,
+            0.46
+          ],
+          "known_n": 6,
+          "deltas": [
+            {
+              "kind": "NEW_OBJECT",
+              "ref": 1013,
+              "label": "person",
+              "xyz": [
+                -0.16,
+                -0.15,
+                0.68
+              ],
+              "dist_m": 0.29
+            }
+          ]
+        },
+        "raw_events": [
+          {
+            "kind": "NEW_OBJECT",
+            "ref": 1013,
+            "label": "person",
+            "shift_m": null
+          }
+        ]
+      },
+      {
+        "frame_idx": 23,
+        "time_s": 11.504,
+        "tokens": 84,
+        "delta": {
+          "mode": "familiar_delta",
+          "t": 23,
+          "ego": [
+            -0.11,
+            0.0,
+            0.38
+          ],
+          "known_n": 6,
+          "deltas": [
+            {
+              "kind": "DISPLACED_OBJECT",
+              "ref": 1,
+              "label": "chair",
+              "from": [
+                -0.31,
+                -0.2,
+                0.58
+              ],
+              "to": [
+                -0.03,
+                -0.18,
+                0.56
+              ],
+              "shift_m": 0.28
+            }
+          ]
+        },
+        "raw_events": [
+          {
+            "kind": "DISPLACED_OBJECT",
+            "ref": 1,
+            "label": "chair",
+            "shift_m": 0.2778
+          }
+        ]
+      },
+      {
+        "frame_idx": 25,
+        "time_s": 12.504,
+        "tokens": 69,
+        "delta": {
+          "mode": "familiar_delta",
+          "t": 25,
+          "ego": [
+            -0.15,
+            0.0,
+            0.07
+          ],
+          "known_n": 6,
+          "deltas": [
+            {
+              "kind": "NEW_OBJECT",
+              "ref": 1015,
+              "label": "microwave",
+              "xyz": [
+                0.25,
+                0.07,
+                0.56
+              ],
+              "dist_m": 0.64
+            }
+          ]
+        },
+        "raw_events": [
+          {
+            "kind": "NEW_OBJECT",
+            "ref": 1015,
+            "label": "microwave",
+            "shift_m": null
+          }
+        ]
+      }
+    ]
+  },
+  "tokens": {
+    "full_scene_objects_tokens_per_frame": 762,
+    "full_scene_graph_tokens": 1432,
+    "naive_live_replay_tokens": 16764,
+    "total_delta_tokens": 293,
+    "mean_delta_tokens": 73.2,
+    "delta_tokens_per_call": [
+      70,
+      70,
+      84,
+      69
+    ],
+    "compression_per_call_vs_objects_x": 10.4,
+    "compression_per_call_vs_full_sg_x": 19.5,
+    "total_stream_compression_x": 57.2
+  },
+  "per_frame": [
+    {
+      "frame_idx": 0,
+      "time_s": 0.0,
+      "phase": "anchor_window",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0289,
+      "llm_triggered": false,
+      "step_ms": 3.752,
+      "predict_ms": 0.63
+    },
+    {
+      "frame_idx": 1,
+      "time_s": 0.5,
+      "phase": "anchor_window",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0493,
+      "llm_triggered": false,
+      "step_ms": 2.873,
+      "predict_ms": 0.469
+    },
+    {
+      "frame_idx": 2,
+      "time_s": 1.0,
+      "phase": "anchor_window",
+      "n_obs": 6,
+      "max_anchor_shift": 0.0837,
+      "llm_triggered": false,
+      "step_ms": 3.218,
+      "predict_ms": 0.41
+    },
+    {
+      "frame_idx": 3,
+      "time_s": 1.501,
+      "phase": "anchor_window",
+      "n_obs": 7,
+      "max_anchor_shift": 0.0404,
+      "llm_triggered": false,
+      "step_ms": 3.617,
+      "predict_ms": 0.436
+    },
+    {
+      "frame_idx": 4,
+      "time_s": 2.001,
+      "phase": "anchor_window",
+      "n_obs": 7,
+      "max_anchor_shift": 0.0374,
+      "llm_triggered": false,
+      "step_ms": 3.658,
+      "predict_ms": 0.469
+    },
+    {
+      "frame_idx": 5,
+      "time_s": 2.501,
+      "phase": "anchor_window",
+      "n_obs": 6,
+      "max_anchor_shift": 0.0862,
+      "llm_triggered": false,
+      "step_ms": 3.339,
+      "predict_ms": 0.471
+    },
+    {
+      "frame_idx": 6,
+      "time_s": 3.001,
+      "phase": "anchor_window",
+      "n_obs": 5,
+      "max_anchor_shift": 0.1425,
+      "llm_triggered": false,
+      "step_ms": 3.702,
+      "predict_ms": 0.536
+    },
+    {
+      "frame_idx": 7,
+      "time_s": 3.501,
+      "phase": "anchor_window",
+      "n_obs": 6,
+      "max_anchor_shift": 0.0779,
+      "llm_triggered": false,
+      "step_ms": 3.64,
+      "predict_ms": 0.463
+    },
+    {
+      "frame_idx": 8,
+      "time_s": 4.001,
+      "phase": "live_monitor",
+      "n_obs": 4,
+      "max_anchor_shift": 0.0812,
+      "anchor_shifts": {
+        "1": 0.0155,
+        "2": 0.0723,
+        "4": 0.0812,
+        "3": 0.0211
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.8866,
+      "step_ms": 2.985,
+      "predict_ms": 0.607
+    },
+    {
+      "frame_idx": 9,
+      "time_s": 4.502,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0792,
+      "anchor_shifts": {
+        "1": 0.0168,
+        "2": 0.0691,
+        "3": 0.0247,
+        "4": 0.0792,
+        "6": 0.0083
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.8914,
+      "step_ms": 3.194,
+      "predict_ms": 0.47
+    },
+    {
+      "frame_idx": 10,
+      "time_s": 5.002,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0858,
+      "anchor_shifts": {
+        "1": 0.0198,
+        "2": 0.0708,
+        "4": 0.0858,
+        "3": 0.0224
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.8757,
+      "step_ms": 3.005,
+      "predict_ms": 0.442
+    },
+    {
+      "frame_idx": 11,
+      "time_s": 5.502,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.1141,
+      "anchor_shifts": {
+        "1": 0.0184,
+        "2": 0.0576,
+        "4": 0.1141,
+        "3": 0.0171,
+        "5": 0.1009
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.848,
+      "step_ms": 3.151,
+      "predict_ms": 0.5
+    },
+    {
+      "frame_idx": 12,
+      "time_s": 6.002,
+      "phase": "live_monitor",
+      "n_obs": 6,
+      "max_anchor_shift": 0.0904,
+      "anchor_shifts": {
+        "1": 0.0358,
+        "2": 0.0592,
+        "5": 0.0904,
+        "3": 0.0391
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 12.9553,
+      "step_ms": 4.037,
+      "predict_ms": 0.523
+    },
+    {
+      "frame_idx": 13,
+      "time_s": 6.502,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0859,
+      "anchor_shifts": {
+        "1": 0.0465,
+        "2": 0.0634,
+        "5": 0.0859
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 17.2449,
+      "step_ms": 3.76,
+      "predict_ms": 0.519
+    },
+    {
+      "frame_idx": 14,
+      "time_s": 7.002,
+      "phase": "live_monitor",
+      "n_obs": 6,
+      "max_anchor_shift": 0.1155,
+      "anchor_shifts": {
+        "1": 0.0602,
+        "2": 0.0566,
+        "5": 0.1155,
+        "3": 0.0259
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 12.9602,
+      "step_ms": 3.727,
+      "predict_ms": 0.536
+    },
+    {
+      "frame_idx": 15,
+      "time_s": 7.503,
+      "phase": "live_monitor",
+      "n_obs": 2,
+      "max_anchor_shift": 0.0621,
+      "anchor_shifts": {
+        "2": 0.0546,
+        "1": 0.0621
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.8796,
+      "step_ms": 3.091,
+      "predict_ms": 0.54
+    },
+    {
+      "frame_idx": 16,
+      "time_s": 8.003,
+      "phase": "live_monitor",
+      "n_obs": 3,
+      "max_anchor_shift": 0.0357,
+      "anchor_shifts": {
+        "2": 0.0357
+      },
+      "candidates": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1008,
+          "label": "person"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 25.9403,
+      "step_ms": 3.382,
+      "predict_ms": 0.741
+    },
+    {
+      "frame_idx": 17,
+      "time_s": 8.503,
+      "phase": "live_monitor",
+      "n_obs": 1,
+      "max_anchor_shift": 0.0399,
+      "anchor_shifts": {
+        "2": 0.0399
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 2.689,
+      "predict_ms": 0.582
+    },
+    {
+      "frame_idx": 18,
+      "time_s": 9.003,
+      "phase": "live_monitor",
+      "n_obs": 1,
+      "max_anchor_shift": 0.0228,
+      "anchor_shifts": {
+        "2": 0.0228
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 2.529,
+      "predict_ms": 0.574
+    },
+    {
+      "frame_idx": 19,
+      "time_s": 9.503,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.0605,
+      "anchor_shifts": {
+        "2": 0.0605,
+        "3": 0.0186
+      },
+      "candidates": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1011,
+          "label": "refrigerator"
+        },
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1012,
+          "label": "washing machine"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 3.903,
+      "predict_ms": 0.625
+    },
+    {
+      "frame_idx": 20,
+      "time_s": 10.003,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.1305,
+      "anchor_shifts": {
+        "2": 0.1305,
+        "3": 0.0113
+      },
+      "candidates": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1013,
+          "label": "person"
+        },
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1011,
+          "label": "refrigerator"
+        }
+      ],
+      "newly_confirmed": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1011,
+          "label": "refrigerator"
+        }
+      ],
+      "llm_triggered": true,
+      "llm_delta_tokens": 70,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 3.999,
+      "predict_ms": 0.613
+    },
+    {
+      "frame_idx": 21,
+      "time_s": 10.504,
+      "phase": "live_monitor",
+      "n_obs": 3,
+      "max_anchor_shift": 0.2831,
+      "anchor_shifts": {
+        "4": 0.1564,
+        "1": 0.2831
+      },
+      "candidates": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1013,
+          "label": "person"
+        },
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1013,
+          "label": "person"
+        }
+      ],
+      "llm_triggered": true,
+      "llm_delta_tokens": 70,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 2.411,
+      "predict_ms": 0.369
+    },
+    {
+      "frame_idx": 22,
+      "time_s": 11.004,
+      "phase": "live_monitor",
+      "n_obs": 5,
+      "max_anchor_shift": 0.1878,
+      "anchor_shifts": {
+        "4": 0.1816,
+        "3": 0.0313,
+        "2": 0.1878
+      },
+      "candidates": [],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 0.0,
+      "step_ms": 3.307,
+      "predict_ms": 0.419
+    },
+    {
+      "frame_idx": 23,
+      "time_s": 11.504,
+      "phase": "live_monitor",
+      "n_obs": 6,
+      "max_anchor_shift": 0.2778,
+      "anchor_shifts": {
+        "1": 0.2778,
+        "2": 0.0991,
+        "4": 0.1541,
+        "3": 0.0367
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "llm_triggered": true,
+      "llm_delta_tokens": 84,
+      "raw_mean_surprise": 26.3487,
+      "step_ms": 4.016,
+      "predict_ms": 0.476
+    },
+    {
+      "frame_idx": 24,
+      "time_s": 12.004,
+      "phase": "live_monitor",
+      "n_obs": 7,
+      "max_anchor_shift": 0.2635,
+      "anchor_shifts": {
+        "2": 0.0379,
+        "4": 0.0828,
+        "1": 0.2635,
+        "3": 0.0385
+      },
+      "candidates": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1015,
+          "label": "microwave"
+        },
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 19.3332,
+      "step_ms": 4.812,
+      "predict_ms": 0.65
+    },
+    {
+      "frame_idx": 25,
+      "time_s": 12.504,
+      "phase": "live_monitor",
+      "n_obs": 6,
+      "max_anchor_shift": 0.2601,
+      "anchor_shifts": {
+        "1": 0.2601,
+        "2": 0.0399,
+        "4": 0.0355,
+        "3": 0.037
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        },
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1015,
+          "label": "microwave"
+        }
+      ],
+      "newly_confirmed": [
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1015,
+          "label": "microwave"
+        }
+      ],
+      "llm_triggered": true,
+      "llm_delta_tokens": 69,
+      "raw_mean_surprise": 12.9064,
+      "step_ms": 3.974,
+      "predict_ms": 0.506
+    },
+    {
+      "frame_idx": 26,
+      "time_s": 13.004,
+      "phase": "live_monitor",
+      "n_obs": 7,
+      "max_anchor_shift": 0.2766,
+      "anchor_shifts": {
+        "1": 0.2766,
+        "2": 0.0136,
+        "4": 0.0281,
+        "3": 0.0198,
+        "5": 0.0555
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 12.9024,
+      "step_ms": 5.005,
+      "predict_ms": 0.548
+    },
+    {
+      "frame_idx": 27,
+      "time_s": 13.505,
+      "phase": "live_monitor",
+      "n_obs": 8,
+      "max_anchor_shift": 0.2717,
+      "anchor_shifts": {
+        "1": 0.2717,
+        "2": 0.0265,
+        "4": 0.0444,
+        "5": 0.0755,
+        "3": 0.0116
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        },
+        {
+          "kind": "NEW_OBJECT",
+          "ref": 1021,
+          "label": "tv"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 10.3546,
+      "step_ms": 5.156,
+      "predict_ms": 0.657
+    },
+    {
+      "frame_idx": 28,
+      "time_s": 14.005,
+      "phase": "live_monitor",
+      "n_obs": 8,
+      "max_anchor_shift": 0.2726,
+      "anchor_shifts": {
+        "1": 0.2726,
+        "2": 0.0285,
+        "4": 0.0374,
+        "5": 0.0751,
+        "3": 0.0133
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 17.2286,
+      "step_ms": 4.422,
+      "predict_ms": 0.58
+    },
+    {
+      "frame_idx": 29,
+      "time_s": 14.505,
+      "phase": "live_monitor",
+      "n_obs": 9,
+      "max_anchor_shift": 0.271,
+      "anchor_shifts": {
+        "1": 0.271,
+        "2": 0.0232,
+        "4": 0.0419,
+        "3": 0.0137,
+        "5": 0.0847
+      },
+      "candidates": [
+        {
+          "kind": "DISPLACED_OBJECT",
+          "ref": 1,
+          "label": "chair"
+        }
+      ],
+      "newly_confirmed": [],
+      "llm_triggered": false,
+      "llm_delta_tokens": 0,
+      "raw_mean_surprise": 16.169,
+      "step_ms": 4.561,
+      "predict_ms": 0.6
+    }
+  ]
+}

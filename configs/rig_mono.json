@@ -1,0 +1,4 @@
+{
+  "_": "Одна камера. source: путь к файлу, номер устройства OpenCV (\"0\") или URL (rtsp://user:pass@host/stream). Без K — фокус из hfov_deg.",
+  "cameras": [{"name": "cam0", "source": "0", "width": 1280, "height": 720, "hfov_deg": 70}]
+}
