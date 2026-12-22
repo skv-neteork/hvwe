@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .canonical_priors import infer_movable_prior, raw_objects_from_scene, resolve_scene_scale
 from .spatial_fit import check_aperture_passage, pack_objects_in_container
 from .voxel_assembly import VoxelAssemblySolver, _build_strict_so3_graph, _compute_free_map
 
@@ -382,6 +383,7 @@ class MentalWorkspace:
         self._scene_physics_map: Any = None
         self._scene_space_id: Optional[int] = None
         self._scene_scale_m: float = 1.0
+        self._scene_scale_source: str = "default"
 
     # ------------------------------------------------------------------
     # Загрузка реальной 3D-сцены (scene_graph.json) + PropertyMemory + physics_map
@@ -393,19 +395,22 @@ class MentalWorkspace:
         property_memory: Any = None,
         physics_map: Any = None,
         space_id: Optional[int] = None,
-        scale_m: float = 1.0,
+        scale_m: Union[float, str, None] = None,
     ) -> Dict[str, Any]:
         """
         Загружает реальную 3D-сцену (путь к scene_graph.json, распарсенный dict или список объектов)
-        в MentalWorkspace. Свойства объектов (solid/passable/movable/supportive) берутся исключительно
-        из PropertyMemory / inline-свойств объекта + универсального геометрического дефолта (без хардкода классов).
+        в MentalWorkspace. Свойства объектов (solid/passable/movable/supportive) берутся
+        из PropertyMemory / inline-свойств объекта, затем из канонических priors, затем из
+        универсального геометрического дефолта.
         """
-        scale = max(1e-6, float(scale_m))
         if isinstance(scene_graph_or_objects, (str, os.PathLike)):
             with open(scene_graph_or_objects, "r", encoding="utf-8") as f:
                 data = json.load(f)
         else:
             data = scene_graph_or_objects
+
+        raw_for_scale = raw_objects_from_scene(data)
+        scale, scale_source = resolve_scene_scale(scale_m, raw_for_scale)
 
         if isinstance(data, dict):
             raw_objs = data.get("objects", [])
@@ -431,6 +436,7 @@ class MentalWorkspace:
         self._scene_physics_map = ph
         self._scene_space_id = sid
         self._scene_scale_m = scale
+        self._scene_scale_source = scale_source
 
         parsed: List[Dict[str, Any]] = []
         pts_min: List[np.ndarray] = []
@@ -465,6 +471,9 @@ class MentalWorkspace:
                 eff_props.update(pm.get_effective_properties(oid, label, max_lod="L2"))
             if isinstance(obj.get("properties"), dict):
                 eff_props.update(obj["properties"])
+            for inline_key in ("solid", "passable", "movable", "supportive"):
+                if inline_key in obj and inline_key not in eff_props:
+                    eff_props[inline_key] = obj[inline_key]
 
             p_passable = _extract_bool_property(eff_props, "passable")
             p_solid = _extract_bool_property(eff_props, "solid")
@@ -477,7 +486,10 @@ class MentalWorkspace:
                 solid = bool(p_solid) and not (p_passable is True)
             else:
                 solid = not passable
-            movable = bool(p_movable) if p_movable is not None else False
+            if p_movable is not None:
+                movable = bool(p_movable)
+            else:
+                movable = infer_movable_prior(label, size)
             if p_supportive is not None:
                 supportive = bool(p_supportive)
             else:
@@ -521,9 +533,74 @@ class MentalWorkspace:
             "supportive": sum(1 for o in parsed if o["supportive"]),
             "space_id": sid,
             "scale_m": scale,
+            "scale_source": scale_source,
             "bounds_min": [round(float(v), 4) for v in self._scene_bounds[0]],
             "bounds_max": [round(float(v), 4) for v in self._scene_bounds[1]],
         }
+
+    def export_scene_payload(self) -> Dict[str, Any]:
+        """JSON-serialisable metric snapshot of the currently loaded scene."""
+        objects = []
+        for obj in self._scene_objects:
+            objects.append({
+                "id": str(obj["id"]),
+                "label": str(obj["label"]),
+                "pos": [float(x) for x in obj["pos"]],
+                "size": [float(x) for x in obj["size"]],
+                "solid": bool(obj["solid"]),
+                "passable": bool(obj["passable"]),
+                "movable": bool(obj["movable"]),
+                "supportive": bool(obj["supportive"]),
+            })
+        cams = None
+        if self._scene_camera_centers is not None:
+            cams = np.asarray(self._scene_camera_centers, dtype=np.float64).tolist()
+        bounds = None
+        if self._scene_bounds is not None:
+            bounds = {
+                "min": [float(v) for v in self._scene_bounds[0]],
+                "max": [float(v) for v in self._scene_bounds[1]],
+            }
+        return {
+            "space_id": self._scene_space_id,
+            "scale_m": float(self._scene_scale_m),
+            "scale_source": str(self._scene_scale_source),
+            "objects": objects,
+            "camera_centers_xyz": cams,
+            "bounds": bounds,
+        }
+
+    def restore_scene_payload(
+        self,
+        payload: Dict[str, Any],
+        property_memory: Any = None,
+        physics_map: Any = None,
+    ) -> Dict[str, Any]:
+        """Restore a previously persisted metric scene without re-applying scale."""
+        objects = []
+        for obj in payload.get("objects") or []:
+            restored = dict(obj)
+            restored["xyz"] = obj.get("pos", obj.get("xyz", [0.0, 0.0, 0.0]))
+            objects.append(restored)
+        data: Dict[str, Any] = {"objects": objects}
+        if payload.get("camera_centers_xyz"):
+            data["camera_centers_xyz"] = payload["camera_centers_xyz"]
+        if payload.get("space_id") is not None:
+            data["space_id"] = int(payload["space_id"])
+        meta = self.load_scene_graph(
+            data,
+            property_memory=property_memory,
+            physics_map=physics_map,
+            space_id=payload.get("space_id"),
+            scale_m=1.0,
+        )
+        if payload.get("scale_m") is not None:
+            self._scene_scale_m = float(payload["scale_m"])
+            meta["scale_m"] = float(payload["scale_m"])
+        if payload.get("scale_source"):
+            self._scene_scale_source = str(payload["scale_source"])
+            meta["scale_source"] = str(payload["scale_source"])
+        return meta
 
     def _refresh_scene_properties(self) -> None:
         """Обновляет свойства уже загруженных объектов из PropertyMemory, если память менялась."""
