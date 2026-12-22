@@ -1,6 +1,6 @@
-"""HVWE v0.1.0 — Lightweight Right-Hemisphere 3D Cognitive Coprocessor."""
+"""HVWE v0.2.0 — Lightweight Right-Hemisphere 3D Cognitive Coprocessor."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .contracts import SensoryPulse, PolarUncertainty, BaseAdapter
 from .bayes_laws import HypothesisEvidence
