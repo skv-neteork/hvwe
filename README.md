@@ -76,7 +76,7 @@ pip install -e .
 Optional extras:
 
 ```bash
-pip install -e ".[dev]"      # pytest
+pip install -e ".[dev]"      # pytest + OpenCV/Pillow/matplotlib used by the test suite
 pip install -e ".[viz]"      # matplotlib top-view & report plots
 pip install -e ".[sim]"      # pybullet learning-stand benchmark
 pip install -e ".[vision]"   # torch, ultralytics, transformers, opencv (GPU eyes)
