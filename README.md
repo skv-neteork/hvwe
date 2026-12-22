@@ -5,13 +5,13 @@
 <h1 align="center">HVWE — Hierarchical Vector World Engine</h1>
 
 <p align="center">
-  <strong>v0.1.0</strong> · 3D-first spatial world model for LLM and robotics agents
+  <strong>v0.2.0</strong> · 3D-first spatial world model for LLM and robotics agents
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Tests-180%20passed-brightgreen.svg" alt="Tests: 180 passed">
+  <img src="https://img.shields.io/badge/Tests-204%20passed-brightgreen.svg" alt="Tests: 204 passed">
   <img src="https://img.shields.io/badge/Runtime-Pure%20CPU-orange.svg" alt="Runtime: Pure CPU">
 </p>
 
@@ -26,9 +26,24 @@
 
 Instead of streaming raw video frames into a multimodal LLM every second, HVWE maintains a persistent 3D metric map of rooms, objects, physical laws, and learned affordances on CPU (requiring only `numpy` and SQLite, zero `torch`). Incoming observations are reconciled against the 3D scene baseline so the upstream LLM only receives compact ~48-token JSON deltas when something genuinely changes or poses a hazard.
 
+## What's new in v0.2.0
+
+`v0.2.0` is the persistent-world release on top of `v0.1.0`. The CPU test suite is **204 passed, 1 skipped** (`pybullet` optional).
+
+- **Persistent SQLite world DB + event log.** `WorldDBConfig` enables WAL on `world.hvwe.db`. `WorldHistory` records a Git-like `world_commits` event log (`diff`, `checkout_at`, TTL pruning). Loaded scene objects and human-readable labels (`chair`, `cabinet`, `trash can`) survive process restart, including `hvwe-mcp --db`.
+- **Automatic metric scale and movability priors.** `canonical_priors.py` estimates uncalibrated monocular scenes with `auto_prior` (`scale_m="auto"`) from typical object sizes, and supplies low-confidence `movable` priors until PropertyMemory has observations.
+- **OBB carry imagination.** MentalWorkspace uses 2D oriented-box SAT for spatial clearance, including 90° yaw, exposed as MCP tool `hvwe_imagine_carry`.
+- **`hvwe-mcp` 0.2.0.** Thin pure-CPU JSON-RPC / MCP stdio server: `hvwe_world_state`, `hvwe_recognize_room`, `hvwe_imagine_walk`, `hvwe_imagine_carry`, `hvwe_world_diff`, `hvwe_checkout_at`.
+
+### Known limitation
+
+The bundled monocular video extractor (`VGGT` + `YOLO`) is still experimental on long or complex real-world walkthroughs, for example outdoor-to-indoor turns. Sliding-window trajectory alignment (`Sim(3)` / pose-graph) and multi-frame instance tracking are scheduled for `v0.3.0`. `v0.2.0` is the persistent metric world, MCP, and carry/walk layer on top of an already extracted `scene_graph.json`.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full `v0.2.0` notes.
+
 ## VLM vs HVWE
 
-| | Streaming every frame into a VLM | HVWE v0.1.0 |
+| | Streaming every frame into a VLM | HVWE v0.2.0 |
 |---|---|---|
 | **World state** | Rebuilt from raw video on each call | Persistent 3D metric map of rooms, objects, physics, and affordances |
 | **What the LLM sees** | Full scene context | Compact JSON deltas when something changes or poses a hazard |
@@ -63,7 +78,7 @@ All numbers below were measured on pure CPU (`torch_loaded: false`) on real reco
 | Cold restart from SQLite | **16.1 ms** (Colab CPU: **27.6 ms**) | 100% recovery of rooms, 384D fingerprints (`cos = 0.9862`), physics, SPRT & L2 overrides |
 | LLM token compression | **48 tokens** (**255.2×** vs full scene) | `192`-byte JSON delta for chair shift (`1005:chair`) vs `12,251`-token raw scene JSON (`68.04×` vs two-visit `reloc` scene graphs) |
 | Online property learning | **`movable: CONFIRMED`** (`p = 0.7938`) | Beta + SPRT posterior across 3 visits without hardcoded class names |
-| CPU test suite | **180 passed, 1 skipped** | `pytest` with `torch` blocked (only optional `pybullet` benchmark skipped) |
+| CPU test suite | **204 passed, 1 skipped** | `pytest` with `torch` blocked (only optional `pybullet` benchmark skipped) |
 
 ## Installation
 
@@ -80,6 +95,7 @@ pip install -e ".[dev]"      # pytest + OpenCV/Pillow/matplotlib used by the tes
 pip install -e ".[viz]"      # matplotlib top-view & report plots
 pip install -e ".[sim]"      # pybullet learning-stand benchmark
 pip install -e ".[vision]"   # torch, ultralytics, transformers, opencv (GPU eyes)
+pip install -e ".[mcp]"      # MCP SDK extra; `hvwe-mcp` itself is a stdio JSON-RPC server
 ```
 
 ## Quick Start
@@ -101,7 +117,13 @@ This executes the full lifecycle on real 3D scenes in **~0.25 s** on CPU without
 5. Simulates walking and carrying bulky furniture (with 90° tilt checks) in `MentalWorkspace`.
 6. Cold-restarts from SQLite in `16.1 ms` and verifies 100% state recovery.
 
-### 3. Minimal Python API example
+### 3. Start the MCP stdio server
+```bash
+hvwe-mcp --db world.hvwe.db
+```
+The server restores a previously loaded scene from SQLite, so walk/carry tools can run without re-passing `scene_graph`.
+
+### 4. Minimal Python API example
 ```python
 from hvwe import RightHemisphere
 
@@ -119,7 +141,7 @@ print(res["passable"], res["best_orientation"], res["min_clearance_m"])
 - `src/hvwe/experimental/` — research modules under active iteration
 - `src/hvwe_adapters/` — optional adapters (MCP server, text bridge, ROS 2, YOLO/CLIP vision, audio)
 - `examples/vision_frontends/` — optional GPU perception frontends (StreamVGGT, YOLO-World, DINOv2)
-- `tests/` — pure-CPU unit and integration test suite (`pytest`, 180 passed)
+- `tests/` — pure-CPU unit and integration test suite (`pytest`, 204 passed, 1 skipped)
 - `run_hvwe_e2e_demo.py` — full-cycle pure-CPU demonstration
 - `run_hvwe_brain_demo.py` — familiar-scene monitoring & token-compression demo
 - `benchmarks/` — learning stand & external physics benchmarks

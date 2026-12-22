@@ -57,6 +57,7 @@ class RightHemisphere:
         self.physics_map = PlacePhysics(self.hippocampus.db)   # разреженно: записи только там, где физика отличается от умолчания
         self.observed_labels: Dict[int, str] = {}
         self._prev_visible_refs: set = set()
+        self._cut_pending = None
         self.peak_speeds: Dict[int, float] = {}
         self._ema_vels: Dict[tuple, np.ndarray] = {}
         self.episode_roster: Dict[int, dict] = {}
@@ -300,6 +301,96 @@ class RightHemisphere:
         applied = cc.poll()
         return {"inspect_sent": sent, "applied": [getattr(a, "id", None) or (a.get("route") if isinstance(a, dict) else None) for a in applied],
                 "pending": len(cc.pending), "L1_calls": cc.stats["L1_calls"]}
+
+    def reset_working_scene(self, new_space_id: Optional[int] = None) -> dict:
+        """Clear transient working-scene RAM and switch the active space.
+
+        Learned blueprints, laws, PropertyMemory, and persisted labels stay in SQLite.
+        `eyes_runner.py` and `_do_scene_cut` both call this; the returned dict is the
+        SCENE_CUT payload (`old_space_id`, `new_space_id`, ...).
+        """
+        old_space_id = int(self.current_space_id)
+        try:
+            self._persist_instance_labels()
+        except Exception:
+            _log.debug("Не удалось сохранить подписи перед reset_working_scene", exc_info=True)
+        try:
+            self.property_memory.flush()
+        except Exception:
+            _log.debug("Не удалось flush PropertyMemory перед reset_working_scene", exc_info=True)
+
+        removed = 0
+        for iid in list(self.core.instances.keys()):
+            if iid != self.self_id:
+                del self.core.instances[iid]
+                removed += 1
+        self.core.ext_refs = {k: v for k, v in self.core.ext_refs.items() if v == self.self_id}
+
+        self._ema_vels.clear()
+        self._prev_visible_refs.clear()
+        self.peak_speeds.clear()
+        self.episode_roster.clear()
+        self.observed_labels.clear()
+        self.lod_levels.clear()
+        self.important_iids.clear()
+        self._surprise_streak.clear()
+        self._cut_pending = None
+        if hasattr(self, "_static_ticks"):
+            self._static_ticks.clear()
+
+        nf = getattr(self, "neural_field", None)
+        if nf is not None:
+            if hasattr(nf, "alive"):
+                nf.alive[:] = False
+            if hasattr(nf, "last_resonances"):
+                nf.last_resonances.clear()
+
+        if getattr(self, "loop", None) is not None and hasattr(self.loop, "tracks"):
+            self.loop.tracks.clear()
+        if getattr(self, "dynamometer", None) is not None and hasattr(self.dynamometer, "reset_scene"):
+            self.dynamometer.reset_scene()
+        ctrl = getattr(self, "ctrl", None)
+        if ctrl is not None:
+            if hasattr(getattr(ctrl, "causal", None), "reset_scene"):
+                ctrl.causal.reset_scene()
+            if hasattr(getattr(ctrl, "social", None), "reset_episode"):
+                ctrl.social.reset_episode()
+
+        if new_space_id is not None:
+            self.current_space_id = int(new_space_id)
+        else:
+            self.current_space_id = int(self.current_space_id) + 1
+        self._max_space_id = max(int(getattr(self, "_max_space_id", 1)), int(self.current_space_id))
+
+        if getattr(self, "hippocampus", None) is not None:
+            self.hippocampus.record_dwell(self.current_space_id, ticks=1)
+
+        me = self.core.instances.get(self.self_id)
+        if me is not None:
+            me.space_id = self.current_space_id
+            if hasattr(me, "children_ids"):
+                me.children_ids.clear()
+
+        if hasattr(self.core, "spaces"):
+            for sp_obj in self.core.spaces.values():
+                for attr in ("instance_ids", "instances", "members", "children"):
+                    bag = getattr(sp_obj, attr, None)
+                    if isinstance(bag, (set, dict, list)):
+                        bag.clear()
+            space = self.core.spaces.get(self.current_space_id)
+            if space is not None and hasattr(space, "instance_ids"):
+                space.instance_ids.add(self.self_id)
+        for idx_attr in ("spatial_grid", "grid", "_grid", "space_members"):
+            bag = getattr(self.core, idx_attr, None)
+            if isinstance(bag, dict):
+                bag.clear()
+
+        self.workspace = MentalWorkspace(self)
+        return {
+            "cleared_objects": int(removed),
+            "old_space_id": int(old_space_id),
+            "new_space_id": int(self.current_space_id),
+        }
 
     def _do_scene_cut(self, prev_ess, prev_bps, pulses) -> bool:
         _new_ess = [p.essence_vector for p in (pulses or []) if not isinstance(p, dict) and getattr(p, 'essence_vector', None) is not None]
