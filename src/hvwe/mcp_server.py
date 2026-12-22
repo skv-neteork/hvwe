@@ -137,12 +137,17 @@ class HVWEMCPServer:
                 state["active_objects"] = [
                     {
                         "id": int(oid),
-                        "label": b.observed_labels.get(oid, f"bp_{inst.blueprint_id}"),
+                        "label": b.resolve_instance_label(oid),
+                        "blueprint_id": int(inst.blueprint_id),
                         "xyz": [round(float(x), 4) for x in inst.coords],
                     }
                     for oid, inst in b.core.instances.items()
                     if oid != b.self_id and inst.vis_state != 3
                 ]
+            ws = getattr(b, "workspace", None)
+            if ws is not None:
+                state["scale_m"] = float(getattr(ws, "_scene_scale_m", 1.0))
+                state["scale_source"] = str(getattr(ws, "_scene_scale_source", "default"))
             return state
 
         if name == "hvwe_recognize_room":

@@ -67,7 +67,96 @@ class WorldHistory:
             "CREATE INDEX IF NOT EXISTS idx_world_commits_scene_ts "
             "ON world_commits(scene_id, timestamp)"
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scene_workspace (
+                space_id     INTEGER PRIMARY KEY,
+                scale_m      REAL NOT NULL,
+                scale_source TEXT NOT NULL DEFAULT 'default',
+                payload_json TEXT NOT NULL,
+                updated_at   REAL NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS instance_labels (
+                instance_id  INTEGER PRIMARY KEY,
+                label        TEXT NOT NULL,
+                blueprint_id INTEGER
+            )
+            """
+        )
         self.conn.commit()
+
+    def save_scene_workspace(
+        self,
+        space_id: int,
+        payload: Dict[str, Any],
+        scale_m: float,
+        scale_source: str = "default",
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO scene_workspace (space_id, scale_m, scale_source, payload_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(space_id) DO UPDATE SET
+                scale_m=excluded.scale_m,
+                scale_source=excluded.scale_source,
+                payload_json=excluded.payload_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                int(space_id),
+                float(scale_m),
+                str(scale_source),
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                float(time.time()),
+            ),
+        )
+        self.conn.commit()
+
+    def load_scene_workspace(self, space_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        if space_id is not None:
+            row = self.conn.execute(
+                "SELECT space_id, scale_m, scale_source, payload_json FROM scene_workspace WHERE space_id = ?",
+                (int(space_id),),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT space_id, scale_m, scale_source, payload_json FROM scene_workspace "
+                "ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row[3])
+        payload["space_id"] = int(row[0])
+        payload["scale_m"] = float(row[1])
+        payload["scale_source"] = str(row[2])
+        return payload
+
+    def save_instance_labels(self, labels: Dict[int, str], blueprints: Optional[Dict[int, int]] = None) -> None:
+        rows = []
+        for iid, label in (labels or {}).items():
+            bp = None if not blueprints else blueprints.get(int(iid))
+            rows.append((int(iid), str(label), None if bp is None else int(bp)))
+        if not rows:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO instance_labels (instance_id, label, blueprint_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(instance_id) DO UPDATE SET
+                label=excluded.label,
+                blueprint_id=COALESCE(excluded.blueprint_id, instance_labels.blueprint_id)
+            """,
+            rows,
+        )
+        self.conn.commit()
+
+    def load_instance_labels(self) -> Dict[int, str]:
+        rows = self.conn.execute("SELECT instance_id, label FROM instance_labels").fetchall()
+        return {int(iid): str(label) for iid, label in rows}
 
     def _latest_commit_id(self, scene_id: str) -> Optional[str]:
         row = self.conn.execute(

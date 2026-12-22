@@ -90,6 +90,7 @@ class RightHemisphere:
             },)))
             self.self_id = next(iter(res["created"]))["instance_id"]
         self.core.instances[self.self_id].is_agent = True
+        self._restore_persisted_world_state()
 
     def _concept_vec(self, name: str) -> np.ndarray:
         v = np.zeros(self.vector_dim, dtype=np.float32)
@@ -464,6 +465,8 @@ class RightHemisphere:
                         elif bp.evidence < 30.0:
                             self.callosum.request_async_identify(iid, bp.id, self.tick, inst.coords.round(2).tolist())
 
+        self._persist_instance_labels()
+
         for _iid, _o in self.core.instances.items():
             if _iid in visible_iids and _iid != self.self_id and _o.parent_id in (0, None) and not getattr(_o, 'is_lod_part', False):
                 spd_now = float(np.linalg.norm(_o.velocity))
@@ -660,18 +663,22 @@ class RightHemisphere:
         self,
         scene_graph_or_objects,
         space_id: Optional[int] = None,
-        scale_m: float = 1.0,
+        scale_m: Union[float, str, None] = None,
     ) -> dict:
         """Загружает реальный 3D scene_graph.json в MentalWorkspace с автопробросом PropertyMemory и physics_map."""
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
-        return ws.load_scene_graph(
+        meta = ws.load_scene_graph(
             scene_graph_or_objects,
             property_memory=self.property_memory,
             physics_map=self.physics_map,
             space_id=sid,
             scale_m=scale_m,
         )
+        self.current_space_id = int(sid)
+        self._persist_loaded_scene(meta, space_id=sid)
+        self._bind_scene_labels_to_instances()
+        return self._record_scene_load_commit(meta, space_id=sid)
 
     def imagine_walk_in_scene(
         self,
@@ -681,7 +688,7 @@ class RightHemisphere:
         agent_radius_m: float = 0.25,
         agent_height_m: Optional[float] = None,
         space_id: Optional[int] = None,
-        scale_m: float = 1.0,
+        scale_m: Union[float, str, None] = 1.0,
         grid_step_m: Optional[float] = None,
         allow_push_movable: bool = True,
         slope_deg: float = 0.0,
@@ -692,13 +699,9 @@ class RightHemisphere:
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
-            ws.load_scene_graph(
-                scene_graph,
-                property_memory=self.property_memory,
-                physics_map=self.physics_map,
-                space_id=sid,
-                scale_m=scale_m,
-            )
+            self.load_scene_graph_to_workspace(scene_graph, space_id=sid, scale_m=scale_m)
+        elif not ws._scene_objects:
+            self._restore_persisted_scene(space_id=sid)
         res = ws.imagine_route_walk(
             start_xyz=start_xyz,
             goal_xyz=goal_xyz,
@@ -722,7 +725,7 @@ class RightHemisphere:
         goal_xyz,
         scene_graph=None,
         space_id: Optional[int] = None,
-        scale_m: float = 1.0,
+        scale_m: Union[float, str, None] = 1.0,
         allow_tilt: bool = True,
         allow_push_movable: bool = True,
         grid_step_m: Optional[float] = None,
@@ -734,13 +737,9 @@ class RightHemisphere:
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
-            ws.load_scene_graph(
-                scene_graph,
-                property_memory=self.property_memory,
-                physics_map=self.physics_map,
-                space_id=sid,
-                scale_m=scale_m,
-            )
+            self.load_scene_graph_to_workspace(scene_graph, space_id=sid, scale_m=scale_m)
+        elif not ws._scene_objects:
+            self._restore_persisted_scene(space_id=sid)
         res = ws.imagine_carry_3d(
             obj_size=obj_size,
             start_xyz=start_xyz,
@@ -1048,17 +1047,112 @@ class RightHemisphere:
 
 
 
+    def _persist_loaded_scene(self, meta: dict, space_id: int = 1) -> None:
+        ws = self._get_workspace()
+        payload = ws.export_scene_payload()
+        self.world_history.save_scene_workspace(
+            space_id=int(space_id),
+            payload=payload,
+            scale_m=float(meta.get("scale_m", ws._scene_scale_m)),
+            scale_source=str(meta.get("scale_source", getattr(ws, "_scene_scale_source", "default"))),
+        )
+
+    def _restore_persisted_scene(self, space_id: Optional[int] = None) -> bool:
+        sid = int(space_id) if space_id is not None else int(self.current_space_id)
+        payload = self.world_history.load_scene_workspace(sid)
+        if payload is None:
+            payload = self.world_history.load_scene_workspace(None)
+        if not payload or not payload.get("objects"):
+            return False
+        ws = self._get_workspace()
+        ws.restore_scene_payload(
+            payload,
+            property_memory=self.property_memory,
+            physics_map=self.physics_map,
+        )
+        if payload.get("space_id") is not None:
+            self.current_space_id = int(payload["space_id"])
+        return True
+
+    def _persist_instance_labels(self) -> None:
+        if not self.observed_labels:
+            return
+        blueprints = {}
+        for iid in self.observed_labels:
+            inst = self.core.instances.get(int(iid))
+            if inst is not None:
+                blueprints[int(iid)] = int(inst.blueprint_id)
+        self.world_history.save_instance_labels(self.observed_labels, blueprints=blueprints)
+
+    def _bind_scene_labels_to_instances(self) -> None:
+        ws = getattr(self, "workspace", None)
+        scene_objs = list(getattr(ws, "_scene_objects", []) or [])
+        if not scene_objs:
+            return
+        for iid, inst in self.core.instances.items():
+            if iid == self.self_id or iid in self.observed_labels:
+                continue
+            nearest = None
+            best = float("inf")
+            for obj in scene_objs:
+                dist = float(np.linalg.norm(np.asarray(inst.coords, dtype=np.float64) - np.asarray(obj["pos"], dtype=np.float64)))
+                if dist < best:
+                    best = dist
+                    nearest = obj
+            if nearest is not None and best <= max(0.75, 0.35 * float(np.max(nearest["size"]))):
+                self.observed_labels[int(iid)] = str(nearest["label"])
+        self._persist_instance_labels()
+
+    def resolve_instance_label(self, instance_id: int) -> str:
+        iid = int(instance_id)
+        label = self.observed_labels.get(iid)
+        if label:
+            return str(label)
+        inst = self.core.instances.get(iid)
+        ws = getattr(self, "workspace", None)
+        scene_objs = list(getattr(ws, "_scene_objects", []) or [])
+        if inst is not None and scene_objs:
+            nearest = None
+            best = float("inf")
+            for obj in scene_objs:
+                dist = float(np.linalg.norm(np.asarray(inst.coords, dtype=np.float64) - np.asarray(obj["pos"], dtype=np.float64)))
+                if dist < best:
+                    best = dist
+                    nearest = obj
+            if nearest is not None and best <= max(0.75, 0.35 * float(np.max(nearest["size"]))):
+                return str(nearest["label"])
+        if inst is not None:
+            return f"bp_{inst.blueprint_id}"
+        return f"obj{iid}"
+
+    def _restore_persisted_world_state(self) -> None:
+        try:
+            stored = self.world_history.load_instance_labels()
+        except Exception:
+            stored = {}
+        for iid, label in stored.items():
+            if iid in self.core.instances:
+                self.observed_labels[int(iid)] = str(label)
+        self._restore_persisted_scene(space_id=self.current_space_id)
+        self._bind_scene_labels_to_instances()
+
     def _record_scene_load_commit(self, meta: dict, space_id: int = 1) -> dict:
         objs = {}
-        for o in getattr(self.mental_workspace, "_scene_objects", []):
+        for o in getattr(self.workspace, "_scene_objects", []):
             objs[str(o.get("id"))] = {
                 "label": str(o.get("label", "unknown")),
                 "xyz": [round(float(x), 4) for x in o.get("pos", [0.0, 0.0, 0.0])],
+                "size": [round(float(x), 4) for x in o.get("size", [0.0, 0.0, 0.0])],
             }
         if objs:
             self.world_history.record_commit(
                 scene_id=f"space_{int(space_id)}",
-                delta={"snapshot": objs},
+                delta={
+                    "snapshot": objs,
+                    "scale_m": meta.get("scale_m"),
+                    "scale_source": meta.get("scale_source"),
+                    "space_id": int(space_id),
+                },
                 summary=f"load_scene_graph loaded={len(objs)}",
             )
         return meta
@@ -1072,6 +1166,10 @@ class RightHemisphere:
         return self.world_history.checkout_at(commit_id_or_ts, scene_id=scene_id)
 
     def close(self):
+        try:
+            self._persist_instance_labels()
+        except Exception:
+            _log.debug("Не удалось сохранить подписи объектов", exc_info=True)
         self.property_memory.flush()
         if getattr(self, "cortical_memory", None) is not None:
             try:
