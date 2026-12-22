@@ -9,6 +9,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+_VALID_SYNC_MODES = {"OFF", "NORMAL", "FULL", "EXTRA"}
+
 
 @dataclass
 class WorldDBConfig:
@@ -23,10 +25,14 @@ class WorldDBConfig:
 
 
 def enable_wal(conn: sqlite3.Connection, synchronous: str = "NORMAL") -> str:
-    """Переводит SQLite-соединение в WAL mode (безопасно для :memory: и файловых БД)."""
+    """Переводит SQLite-соединение в WAL mode, валидирует synchronous и ставит busy_timeout=30000."""
+    sync_mode = str(synchronous).upper()
+    if sync_mode not in _VALID_SYNC_MODES:
+        raise ValueError(f"Invalid SQLite synchronous mode: {synchronous!r}. Allowed: {sorted(_VALID_SYNC_MODES)}")
+    conn.execute("PRAGMA busy_timeout=30000;")
     cur = conn.execute("PRAGMA journal_mode=WAL;")
     mode = cur.fetchone()
-    conn.execute(f"PRAGMA synchronous={synchronous};")
+    conn.execute(f"PRAGMA synchronous={sync_mode};")
     return str(mode[0]).lower() if mode else "unknown"
 
 
@@ -142,7 +148,6 @@ class WorldHistory:
                 state[key] = copy.deepcopy(patch)
         for oid in (delta.get("removed") or []):
             state.pop(str(oid), None)
-        # Поддержка формата FamiliarSceneMonitor deltas
         for ev in (delta.get("deltas") or []):
             kind = ev.get("kind")
             ref = str(ev.get("ref", ev.get("id", "")))
@@ -234,7 +239,7 @@ class WorldHistory:
         delta_ttl_sec: Optional[float] = None,
         max_commits_per_scene: Optional[int] = None,
     ) -> Dict[str, int]:
-        """Удаляет устаревшие дельты старше TTL (оставляя последний коммит каждой сцены)."""
+        """Удаляет устаревшие дельты старше TTL/лимита, предварительно делая squash в первый выживший коммит."""
         now = float(time.time() if now_ts is None else now_ts)
         ttl = self.config.delta_ttl_sec if delta_ttl_sec is None else float(delta_ttl_sec)
         cutoff = now - ttl
@@ -244,39 +249,58 @@ class WorldHistory:
             else int(max_commits_per_scene)
         )
 
-        # Всегда сохраняем последний коммит каждой сцены
-        cur = self.conn.execute(
-            """
-            DELETE FROM world_commits
-            WHERE timestamp < ?
-              AND commit_id NOT IN (
-                  SELECT commit_id FROM (
-                      SELECT commit_id,
-                             ROW_NUMBER() OVER (PARTITION BY scene_id ORDER BY timestamp DESC, rowid DESC) AS rn
-                      FROM world_commits
-                  ) WHERE rn = 1
-              )
-            """,
-            (cutoff,),
-        )
-        deleted_ttl = cur.rowcount
-
+        scenes = [
+            r[0]
+            for r in self.conn.execute("SELECT DISTINCT scene_id FROM world_commits").fetchall()
+        ]
+        deleted_ttl = 0
         deleted_cap = 0
-        if max_n > 0:
-            cur2 = self.conn.execute(
-                """
-                DELETE FROM world_commits
-                WHERE commit_id IN (
-                    SELECT commit_id FROM (
-                        SELECT commit_id,
-                               ROW_NUMBER() OVER (PARTITION BY scene_id ORDER BY timestamp DESC, rowid DESC) AS rn
-                        FROM world_commits
-                    ) WHERE rn > ?
-                )
-                """,
-                (max_n,),
+
+        for sid in scenes:
+            rows = self.conn.execute(
+                "SELECT commit_id, timestamp, delta_json FROM world_commits "
+                "WHERE scene_id = ? ORDER BY timestamp ASC, rowid ASC",
+                (sid,),
+            ).fetchall()
+            if len(rows) <= 1:
+                continue
+
+            # Определяем, какие коммиты отсекаются по TTL (всегда оставляем минимум последний)
+            ttl_drop_ids = set()
+            for cid, ts, _ in rows[:-1]:
+                if float(ts) < cutoff:
+                    ttl_drop_ids.add(cid)
+
+            surviving_after_ttl = [r for r in rows if r[0] not in ttl_drop_ids]
+            cap_drop_ids = set()
+            if max_n > 0 and len(surviving_after_ttl) > max_n:
+                for cid, _, _ in surviving_after_ttl[:-max_n]:
+                    cap_drop_ids.add(cid)
+
+            all_drop_ids = ttl_drop_ids | cap_drop_ids
+            if not all_drop_ids:
+                continue
+
+            # Материализуем состояние на момент первого выжившего коммита (squash)
+            first_surviving_cid = next(r[0] for r in rows if r[0] not in all_drop_ids)
+            state: Dict[str, Dict[str, Any]] = {}
+            for cid, _ts, djson in rows:
+                self._apply_delta(state, json.loads(djson))
+                if cid == first_surviving_cid:
+                    break
+
+            squash_payload = json.dumps({"snapshot": state}, ensure_ascii=False, separators=(",", ":"))
+            self.conn.execute(
+                "UPDATE world_commits SET delta_json = ?, parent_id = NULL WHERE commit_id = ?",
+                (squash_payload, first_surviving_cid),
             )
-            deleted_cap = cur2.rowcount
+            placeholders = ",".join("?" for _ in all_drop_ids)
+            self.conn.execute(
+                f"DELETE FROM world_commits WHERE commit_id IN ({placeholders})",
+                tuple(all_drop_ids),
+            )
+            deleted_ttl += len(ttl_drop_ids)
+            deleted_cap += len(cap_drop_ids)
 
         self.conn.commit()
         return {"deleted_ttl": deleted_ttl, "deleted_cap": deleted_cap}

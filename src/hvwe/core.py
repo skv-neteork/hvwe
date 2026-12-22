@@ -120,6 +120,7 @@ class HierarchicalVectorWorldEngine:
                  default_blueprints: Optional[List[Blueprint]] = None):
         self.db_path = db_path
         self.db = sqlite3.connect(db_path, timeout=30.0)
+        enable_wal(self.db)
         self.db.execute('PRAGMA journal_mode=WAL;'); self.db.execute('PRAGMA synchronous=NORMAL;')
 
         self.blueprints: Dict[int, Blueprint] = {}

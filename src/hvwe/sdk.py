@@ -31,8 +31,12 @@ class RightHemisphere:
         self.dt = dt
         self.vector_dim = vector_dim
         self.lightweight = bool(lightweight)
-        self.property_memory = PropertyMemory(db_path=memory_path)
-        self.world_history = WorldHistory(self.property_memory.conn, config=WorldDBConfig())
+        self.db_config = WorldDBConfig()
+        self.property_memory = PropertyMemory(
+            db_path=memory_path,
+            auto_commit=self.db_config.auto_commit_properties,
+        )
+        self.world_history = WorldHistory(self.property_memory.conn, config=self.db_config)
         self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
         self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
         self.ctrl = CognitiveController(
@@ -590,6 +594,7 @@ class RightHemisphere:
 
         scene_cut_detected = self._detect_scene_cut_step(pulses)
         obs = self._build_step_observations(pulses, me, ego_yaw_rad)
+        self.property_memory.flush()
         loop_res = self.loop.step(obs)
         visible_iids, instant_l1, forked_bps, stage2_iids, st_ticks = self._process_loop_outcomes(obs, loop_res, me)
 
@@ -606,6 +611,23 @@ class RightHemisphere:
                 self._run_heavy_step_pipeline(visible_iids, stage2_iids, loop_res, st_ticks)
             )
 
+        if scene_cut_detected or forked_bps or world_ev or (obs and self.tick == 1):
+            snap_objs = {}
+            for _oid in visible_iids:
+                _inst = self.core.instances.get(_oid)
+                if _inst is not None and _oid != self.self_id:
+                    snap_objs[str(_oid)] = {
+                        "label": self.observed_labels.get(_oid, f"bp_{_inst.blueprint_id}"),
+                        "xyz": [round(float(x), 4) for x in _inst.coords],
+                    }
+            if snap_objs:
+                self.world_history.record_commit(
+                    scene_id=f"space_{self.current_space_id}",
+                    delta={"updated": snap_objs} if self.tick > 1 and not scene_cut_detected else {"snapshot": snap_objs},
+                    summary=f"tick={self.tick} cut={scene_cut_detected} events={len(world_ev)}",
+                    timestamp=float(self.tick),
+                )
+        self.property_memory.flush()
         return {
             "tick": self.tick,
             "decision": self.last_decision,
@@ -777,7 +799,14 @@ class RightHemisphere:
                     c for c in self.cortical_memory._novel_queue if c not in _batch
                 ]
         cortical_replayed = self.cortical_memory.sleep_homeostasis()
+        self.property_memory.flush()
         self.core.save_now()
+        self.property_memory.flush()
+        self.world_history.prune(
+            delta_ttl_sec=self.db_config.delta_ttl_sec,
+            max_commits_per_scene=self.db_config.max_commits_per_scene,
+        )
+        self.property_memory.prune_stale(ttl_sec=self.db_config.unconfirmed_ttl_sec)
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
                 "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed, "cortical_batch_reviewed": cortical_batch_reviewed}
@@ -800,6 +829,7 @@ class RightHemisphere:
         zone: str = "local",
     ) -> int:
         """Регистрирует комнату в hippocampus_map (DINOv2 + объекты), physics_map и property_memory."""
+        self.property_memory.flush()
         sid = self.hippocampus.register_place_from_scene_graph(
             name=room_name,
             objects=objects,
@@ -851,10 +881,18 @@ class RightHemisphere:
                 else:
                     oid = str(bp.get("obj_id", bp.get("id", "")))
                     self.property_memory.teach_instance(oid, cls, key, val, lod=lod)
+        self.property_memory.flush()
+        if objects:
+            self.world_history.record_commit(
+                scene_id=f'space_{int(sid)}',
+                delta={'snapshot': {str(o.get('id', i)): {'label': str(o.get('label', 'unknown')), 'xyz': list(o.get('xyz', o.get('pos', [0.0, 0.0, 0.0])))} for i, o in enumerate(objects)}},
+                summary=f'register_room {room_name} (n={len(objects)})',
+            )
         return sid
 
     def recognize_current_room(self, objects_or_vec, min_sim: float = 0.55) -> Optional[dict]:
         """Узнаёт текущую комнату по DINOv2-отпечаткам (или fallback) и переключает активный узел."""
+        self.property_memory.flush()
         hit = self.hippocampus.recognize_place_visual(objects_or_vec, min_sim=min_sim)
         if hit is None:
             return None
@@ -879,6 +917,7 @@ class RightHemisphere:
         подгружает физические отклонения через physics_map.preload и упреждающе подгружает L2-свойства
         объектов в ближайших lookahead_hops узлах впереди по маршруту через property_memory.prefetch_for_route.
         """
+        self.property_memory.flush()
         s_id = self.hippocampus.resolve_space_id(from_room)
         g_id = self.hippocampus.resolve_space_id(to_room)
         if s_id is None or g_id is None:
@@ -950,6 +989,7 @@ class RightHemisphere:
         Шаг вдоль маршрута: сдвигает скользящее окно упреждения на следующие lookahead_hops узлов
         и освобождает пройденные далёкие узлы из ОЗУ и кеша упреждения.
         """
+        self.property_memory.flush()
         cur_id = self.hippocampus.resolve_space_id(current_room)
         route_ids = [self.hippocampus.resolve_space_id(r) for r in route]
         route_ids = [r for r in route_ids if r is not None]
@@ -1009,6 +1049,21 @@ class RightHemisphere:
 
 
 
+    def _record_scene_load_commit(self, meta: dict, space_id: int = 1) -> dict:
+        objs = {}
+        for o in getattr(self.mental_workspace, "_scene_objects", []):
+            objs[str(o.get("id"))] = {
+                "label": str(o.get("label", "unknown")),
+                "xyz": [round(float(x), 4) for x in o.get("pos", [0.0, 0.0, 0.0])],
+            }
+        if objs:
+            self.world_history.record_commit(
+                scene_id=f"space_{int(space_id)}",
+                delta={"snapshot": objs},
+                summary=f"load_scene_graph loaded={len(objs)}",
+            )
+        return meta
+
     def diff(self, t1, t2, scene_id: Optional[str] = None) -> dict:
         """Компактная дельта изменений 3D-мира между двумя коммитами или метками времени."""
         return self.world_history.diff(t1, t2, scene_id=scene_id)
@@ -1018,6 +1073,7 @@ class RightHemisphere:
         return self.world_history.checkout_at(commit_id_or_ts, scene_id=scene_id)
 
     def close(self):
+        self.property_memory.flush()
         if getattr(self, "cortical_memory", None) is not None:
             try:
                 self.cortical_memory.flush()

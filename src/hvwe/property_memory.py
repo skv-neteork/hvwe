@@ -132,7 +132,7 @@ class PropertyMemory:
     ):
         self.db_path = db_path
         self.min_instances_to_generalize = max(2, int(min_instances_to_generalize))
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         enable_wal(self.db)
         self.auto_commit = bool(auto_commit)
         self._dirty_writes = 0
@@ -762,7 +762,9 @@ class PropertyMemory:
             self.flush()
 
     def flush(self) -> int:
-        """Сбрасывает накопленные изменения свойств в SQLite одним коммитом."""
+        """Сбрасывает накопленные изменения свойств в SQLite одним коммитом (идемпотентно)."""
+        if self.db is None:
+            return 0
         n = self._dirty_writes
         if n > 0 or self.db.in_transaction:
             self.db.commit()
@@ -770,13 +772,17 @@ class PropertyMemory:
         return n
 
     def prune_stale(self, ttl_sec: float = 3600.0, now_ts: Optional[float] = None) -> int:
-        """Удаляет старые неподтверждённые наблюдения старше TTL."""
+        """Удаляет старые неподтверждённые наблюдения старше TTL (не трогая CONFIRMED и PRIOR)."""
+        if self.db is None:
+            return 0
         cutoff = (time.time() if now_ts is None else float(now_ts)) - float(ttl_sec)
         cur = self.db.execute(
-            "DELETE FROM prop_instances WHERE status != 'CONFIRMED' AND updated_at < ?",
+            "DELETE FROM prop_instances WHERE status NOT IN ('CONFIRMED', 'PRIOR') AND updated_at < ?",
             (cutoff,),
         )
         self.db.commit()
+        if hasattr(self, "_prefetch_cache") and isinstance(self._prefetch_cache, dict):
+            self._prefetch_cache.clear()
         return cur.rowcount
 
     def close(self) -> None:
