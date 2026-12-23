@@ -67,6 +67,40 @@ def height_above(X: np.ndarray, floor: dict) -> float:
     return float(floor["n"] @ np.asarray(X, dtype=np.float64) - floor["d"])
 
 
+def is_object_on_floor(
+    floor_dist: Optional[float],
+    depth_dist: float,
+    bottom_height_above_floor: Optional[float] = None,
+    bottom_on_floor_mask: Optional[bool] = None,
+    size_kind: Optional[str] = None,
+    max_floor_height_m: float = 0.35,
+    min_depth_ratio: float = 0.55,
+    max_depth_ratio: float = 1.75,
+) -> bool:
+    """Universal geometry/prior test for whether a 2D detection rests on the floor plane.
+
+    Replaces hardcoded class-name exclusions with physical geometry:
+      1. Priors explicitly measured as height above floor (e.g. 'h_above_floor') are not on floor.
+      2. A valid ray-floor intersection must exist and roughly agree with metric depth
+         (projecting an elevated countertop/wall object to y=0 inflates depth and parallax).
+      3. When bottom height above the fitted floor plane is available, reject elevated bottoms.
+    """
+    if size_kind == "h_above_floor":
+        return False
+    if floor_dist is None or not np.isfinite(floor_dist) or floor_dist <= 0.2:
+        return False
+    if bottom_height_above_floor is not None and np.isfinite(bottom_height_above_floor):
+        if float(bottom_height_above_floor) > float(max_floor_height_m):
+            return False
+    if np.isfinite(depth_dist) and depth_dist > 0.25:
+        ratio = float(floor_dist) / float(depth_dist)
+        if ratio < float(min_depth_ratio) or ratio > float(max_depth_ratio):
+            return False
+    if bottom_on_floor_mask is False and bottom_height_above_floor is None:
+        return False
+    return True
+
+
 # цепочка костей COCO-17: голова-шея ~ (нос→середина плеч)·1.6, плечо→бедро, бедро→колено→лодыжка
 _CHAIN = ((5, 11), (6, 12), (11, 13), (12, 14), (13, 15), (14, 16))
 

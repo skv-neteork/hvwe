@@ -16,12 +16,12 @@ import numpy as np
 # Typical longest AABB edge in metres, plus a conservative movability prior.
 # `movable=None` means "no class prior; fall back to the metric-size heuristic".
 CANONICAL_CLASS_PRIORS: Dict[str, Dict[str, Any]] = {
-    "car": {"size_m": 4.50, "movable": False},
-    "door": {"size_m": 2.05, "movable": False},
-    "chair": {"size_m": 0.90, "movable": True},
+    "car": {"size_m": 4.50, "min_size_m": 2.00, "max_size_m": 6.50, "movable": False},
+    "door": {"size_m": 2.05, "min_size_m": 1.30, "max_size_m": 3.20, "movable": False},
+    "chair": {"size_m": 0.90, "min_size_m": 0.35, "max_size_m": 1.80, "movable": True},
     "desk": {"size_m": 1.40, "movable": False},
     "table": {"size_m": 1.40, "movable": False},
-    "person": {"size_m": 1.70, "movable": False},
+    "person": {"size_m": 1.70, "min_size_m": 0.80, "max_size_m": 2.35, "movable": False},
     "sofa": {"size_m": 2.00, "movable": False},
     "bed": {"size_m": 2.00, "movable": False},
     "monitor": {"size_m": 0.60, "movable": False},
@@ -47,12 +47,13 @@ CANONICAL_CLASS_PRIORS: Dict[str, Dict[str, Any]] = {
     "bottle": {"size_m": 0.25, "movable": True},
     "cup": {"size_m": 0.12, "movable": True},
     "sports ball": {"size_m": 0.24, "movable": True},
-    "bicycle": {"size_m": 1.75, "movable": True},
-    "motorcycle": {"size_m": 2.10, "movable": False},
-    "truck": {"size_m": 6.50, "movable": False},
-    "bus": {"size_m": 10.50, "movable": False},
-    "dog": {"size_m": 0.85, "movable": False},
-    "cat": {"size_m": 0.50, "movable": False},
+    "bicycle": {"size_m": 1.75, "min_size_m": 0.90, "max_size_m": 2.60, "movable": True},
+    "motorcycle": {"size_m": 2.10, "min_size_m": 1.10, "max_size_m": 3.00, "movable": False},
+    "truck": {"size_m": 6.50, "min_size_m": 3.50, "max_size_m": 16.0, "movable": False},
+    "bus": {"size_m": 10.50, "min_size_m": 5.00, "max_size_m": 18.0, "movable": False},
+    "dog": {"size_m": 0.85, "min_size_m": 0.25, "max_size_m": 1.60, "movable": False},
+    "cat": {"size_m": 0.50, "min_size_m": 0.20, "max_size_m": 0.95, "movable": False},
+    "bird": {"size_m": 0.30, "min_size_m": 0.08, "max_size_m": 1.20, "movable": False},
     "potted plant": {"size_m": 0.80, "movable": True},
 }
 
@@ -274,6 +275,17 @@ def metric_plausibility(
     log_err = abs(math.log(max(ratio, 1e-9)))
     max_log_err = math.log(max(1.1, float(outlier_factor)))
     score = float(math.exp(-0.5 * (log_err / max(0.1, float(log_sigma))) ** 2))
+    min_prior = prior.get("min_size_m")
+    max_prior = prior.get("max_size_m")
+    if (min_prior is not None and max_edge < float(min_prior)) or (
+        max_prior is not None and max_edge > float(max_prior)
+    ):
+        return {
+            "plausible": False,
+            "score": round(min(score, 0.15), 4),
+            "reason": "prior_bounds_mismatch",
+            "ratio": round(float(ratio), 4),
+        }
     plausible = bool(log_err <= max_log_err)
     return {
         "plausible": plausible,

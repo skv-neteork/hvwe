@@ -18,6 +18,7 @@ class BackgroundFlow:
         self.max_pts, self.margin, self.min_dist = max_pts, margin, min_dist
         self.prev = None
         self.pts, self.ids, self.next_id = np.zeros((0, 2), np.float32), np.zeros(0, np.int64), 0   # a8: точки живут между кадрами
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def reset(self):
         self.prev = None
@@ -39,6 +40,9 @@ class BackgroundFlow:
 
     def step(self, rgb_arr, depth_map, boxes, focal_px: float):
         gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY) if rgb_arr.ndim == 3 else rgb_arr
+        if gray.dtype != np.uint8:
+            gray = np.clip(gray, 0, 255).astype(np.uint8)
+        gray = self._clahe.apply(gray)
         out = None
         if self.prev is not None and self.prev[0].shape == gray.shape:
             pg, pd, pboxes = self.prev

@@ -1,13 +1,63 @@
 """Public entrypoints for HVWE v0.3.0 Unified 3D Eyes."""
 from __future__ import annotations
 
+import ast
 import os
 import runpy
-from typing import Optional
+from typing import Iterable, List, Optional, Tuple, Union
 
 from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 
+UNIVERSAL_VOCAB: Tuple[str, ...] = (
+    "person",
+    "car", "truck", "bus", "bicycle", "motorcycle",
+    "chair", "table", "desk", "sofa", "cabinet", "door",
+    "backpack", "handbag", "bottle", "tv", "bench", "box", "trash can",
+    "cat", "dog", "bird",
+)
+
+
+def parse_class_list(val: Union[str, Iterable[str], None]) -> List[str]:
+    """Parse a comma-separated string, Python list literal, or iterable of class names."""
+    if not val:
+        return []
+    if isinstance(val, (list, tuple)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    s = str(val).strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            parsed = ast.literal_eval(s)
+            if isinstance(parsed, (list, tuple)):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def build_universal_vocab(
+    classes: Union[str, Iterable[str], None] = None,
+    extra_classes: Union[str, Iterable[str], None] = None,
+    outdoor: Optional[bool] = None,
+    is_nature: Optional[bool] = None,
+) -> List[str]:
+    """Return one universal detection vocabulary regardless of outdoor/nature scene flags.
+
+    Explicit `classes` (HVWE_E3_CLASSES) overrides the default universal vocabulary.
+    `extra_classes` (HVWE_VIDEO_EXTRA) is always appended without duplicates.
+    """
+    _ = (outdoor, is_nature)  # intentionally ignored: no brittle scene-guessing vocab switches
+    ovr = parse_class_list(classes)
+    base = ovr if ovr else list(UNIVERSAL_VOCAB)
+    extra = parse_class_list(extra_classes)
+    return list(dict.fromkeys(base + extra))
+
+
 __all__ = [
+    "UNIVERSAL_VOCAB",
+    "parse_class_list",
+    "build_universal_vocab",
     "UnifiedEyes",
     "UnifiedEyesConfig",
     "FramePacket",

@@ -83,16 +83,49 @@ def vertical_plane_point(u, v, f, cx, cy, rc2w, h, P_foot) -> Optional[np.ndarra
     return C + t * d if t > 0 else None
 
 
-def height_from_depth(us, vs, z, f, cx, cy, rc2w) -> Optional[float]:
-    """Высота камеры над полом по глубине точек пола: h_i = -(Rc2w·z·луч)_y; медиана ближней половины (дальняя моно-глубина шумит)."""
-    us, vs, z = map(np.asarray, (us, vs, z))
+def height_from_depth(
+    us,
+    vs,
+    z,
+    f,
+    cx,
+    cy,
+    rc2w,
+    max_near_z: float = 12.0,
+    near_percentile: float = 30.0,
+    bounds: Optional[Tuple[float, float]] = None,
+) -> Optional[float]:
+    """Высота камеры над полом по глубине точек пола: h_i = -(Rc2w·z·луч)_y.
+
+    Использует ближние точки пола (нижний перцентиль глубины и z <= max_near_z, если их достаточно)
+    и MAD-отсечение выбросов, чтобы дальняя моно-глубина и смещение угла не раздували высоту камеры.
+    """
+    us, vs, z = map(lambda a: np.asarray(a, dtype=np.float64), (us, vs, z))
+    ok = np.isfinite(us) & np.isfinite(vs) & np.isfinite(z) & (z > 0.25)
+    us, vs, z = us[ok], vs[ok], z[ok]
     if len(z) < 20:
         return None
+    near_cap = z <= float(max_near_z)
+    if int(near_cap.sum()) >= 20:
+        us, vs, z = us[near_cap], vs[near_cap], z[near_cap]
     r = np.stack([(us - cx) / f, (vs - cy) / f, np.ones_like(us, dtype=np.float64)], 1) * z[:, None]
     hy = -(r @ rc2w.T)[:, 1]
-    near = z <= np.median(z)
-    hv = hy[near & (hy > 0.2)]
-    return float(np.median(hv)) if len(hv) >= 10 else None
+    z_cut = float(np.percentile(z, float(np.clip(near_percentile, 10.0, 50.0))))
+    hv = hy[(z <= z_cut) & (hy > 0.2)]
+    if len(hv) < 10:
+        hv = hy[(z <= np.median(z)) & (hy > 0.2)]
+    if len(hv) < 10:
+        return None
+    med = float(np.median(hv))
+    mad = float(np.median(np.abs(hv - med)))
+    if mad > 1e-4:
+        inliers = hv[np.abs(hv - med) <= 2.5 * 1.4826 * mad]
+        if len(inliers) >= 6:
+            med = float(np.median(inliers))
+    if bounds is not None:
+        lo, hi = float(bounds[0]), float(bounds[1])
+        med = float(np.clip(med, lo, hi))
+    return med
 
 
 def _seg_lines(segs):

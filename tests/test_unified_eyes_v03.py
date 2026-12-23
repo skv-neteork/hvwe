@@ -21,9 +21,18 @@ from typing import List, Tuple
 import numpy as np
 
 import hvwe
-from hvwe.camera_geom import classify_camera_motion
+from hvwe.camera_geom import classify_camera_motion, height_from_depth, rc2w_from_up, up_from_pitch_roll
 from hvwe.canonical_priors import metric_plausibility
-from hvwe.eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig, run_video
+from hvwe.eyes import (
+    Detection3D,
+    FramePacket,
+    UNIVERSAL_VOCAB,
+    UnifiedEyes,
+    UnifiedEyesConfig,
+    build_universal_vocab,
+    run_video,
+)
+from hvwe.ground import is_object_on_floor
 from hvwe.sdk import RightHemisphere
 from hvwe.world_map import StructuralMap
 
@@ -499,3 +508,240 @@ def test_public_eyes_api_backward_compatibility():
     )
     for name in expected_params:
         assert name in sig.parameters, f"Backward-compatibility break: missing parameter {name}"
+
+
+def test_universal_vocabulary_and_geometric_floor_contact():
+    """Fix 1: one universal vocabulary regardless of outdoor/nature flags + geometric floor check."""
+    v_indoor = build_universal_vocab(outdoor=False, is_nature=False)
+    v_outdoor = build_universal_vocab(outdoor=True, is_nature=False)
+    v_nature = build_universal_vocab(outdoor=True, is_nature=True)
+
+    assert v_indoor == v_outdoor == v_nature == list(UNIVERSAL_VOCAB)
+    for cls in ("person", "car", "truck", "bus", "chair", "table", "cabinet", "bottle", "cat", "dog", "bird"):
+        assert cls in v_nature, f"Universal vocab must contain {cls!r} even when outdoor/nature=True"
+
+    # Overrides & extra classes preserved
+    v_extra = build_universal_vocab(extra_classes="stroller, car")
+    assert "stroller" in v_extra and v_extra.count("car") == 1
+    v_ovr = build_universal_vocab(classes="person, car", extra_classes="cat")
+    assert v_ovr == ["person", "car", "cat"]
+
+    # Geometric floor contact replaces hardcoded class-name exclusions
+    assert is_object_on_floor(floor_dist=3.0, depth_dist=2.8, bottom_height_above_floor=0.05) is True
+    # Elevated bottle on 0.9 m kitchen counter: bottom height > 0.35 m and ray_floor inflated
+    assert is_object_on_floor(floor_dist=4.2, depth_dist=1.6, bottom_height_above_floor=0.90) is False
+    # Elevated object with ray_floor/depth mismatch even without floor height
+    assert is_object_on_floor(floor_dist=5.0, depth_dist=1.8, bottom_height_above_floor=None) is False
+    # Prior explicitly measured as height above floor (e.g. hoop)
+    assert is_object_on_floor(floor_dist=3.0, depth_dist=3.0, size_kind="h_above_floor") is False
+
+
+def test_camera_height_stability_and_vo_pose_jump_gating():
+    """Fix 2a/2b: robust near-field camera height + VO pose-jump gating prevents map teleportation."""
+    # 1) height_from_depth resists far-field outdoor depth blowup (e.g., 4+ m bias on distant pixels)
+    rc2w = rc2w_from_up(up_from_pitch_roll(15.0, 0.0))
+    f, cx, cy = 1000.0, 640.0, 360.0
+    # Near-field true floor points (z in [2, 6] m, true camera height = 1.55 m)
+    rng = np.random.default_rng(11)
+    n_near, n_far = 80, 120
+    z_near = rng.uniform(2.0, 6.0, size=n_near)
+    # Solve for pixel v on floor at height 1.55 m: -(rc2w[1] . [(u-cx)/f, (v-cy)/f, 1]) * z = 1.55
+    u_near = rng.uniform(200.0, 1080.0, size=n_near)
+    # rc2w[1] = [0, -cos(p), -sin(p)] -> -(rc2w[1] . r) = (cos(p)*(v-cy)/f + sin(p)) * z = h
+    cos_p, sin_p = math.cos(math.radians(15.0)), math.sin(math.radians(15.0))
+    v_near = cy + f * (1.55 / z_near - sin_p) / cos_p
+    # Far-field biased outdoor mono depth (z in [15, 35] m with 2.8x height blowup -> ~4.3 m)
+    u_far = rng.uniform(200.0, 1080.0, size=n_far)
+    z_far = rng.uniform(15.0, 35.0, size=n_far)
+    v_far = cy + f * (4.30 / z_far - sin_p) / cos_p
+    h_est = height_from_depth(
+        np.concatenate([u_near, u_far]),
+        np.concatenate([v_near, v_far]),
+        np.concatenate([z_near, z_far]),
+        f, cx, cy, rc2w,
+        bounds=(0.40, 3.00),
+    )
+    assert h_est is not None and 1.35 <= h_est <= 1.75, f"Expected near-field H_CAM ~1.55m, got {h_est}"
+
+    # 2) VO pose-jump gating prevents a single bad VO step from teleporting camera & splitting StructuralMap
+    bg_world = np.vstack([
+        np.stack([np.full(50, -2.5), np.linspace(2.0, 18.0, 50)], axis=1),
+        np.stack([np.full(50, 2.5), np.linspace(2.0, 18.0, 50)], axis=1),
+    ])
+    bg_ids = np.arange(len(bg_world), dtype=np.int64)
+    eyes = UnifiedEyes(UnifiedEyesConfig(fps=5.0, voxel_size_m=0.25, max_cam_speed_mps=5.0))
+    prev_cam = None
+    for i in range(12):
+        t = i * 0.2
+        cam_c = np.array([0.0, 0.30 * i], dtype=np.float64)
+        cur = bg_world - cam_c[None, :]
+        vis = (cur[:, 1] > 1.0) & (cur[:, 1] < 14.0) & (np.abs(cur[:, 0]) / np.maximum(cur[:, 1], 1e-3) < 0.75)
+        cur_v = cur[vis]
+        ids_v = bg_ids[vis]
+        bg_flow = None
+        if prev_cam is not None:
+            shared = [k for k, pid in enumerate(ids_v) if int(pid) in prev_cam]
+            if len(shared) >= 8:
+                xa = np.array([prev_cam[int(ids_v[k])] for k in shared], dtype=np.float64)
+                xb = cur_v[shared]
+                bg_flow = (xa, xb, xb[:, 1].copy(), ids_v[shared])
+        prev_cam = {int(pid): pt.copy() for pid, pt in zip(ids_v, cur_v)}
+        surf_pts, surf_lbls = _corridor_surface_points(np.eye(2), cam_c, 1.5, rng, half_width=2.5, length=18.0)
+
+        # Inject a catastrophic dark->bright VO teleport (12 m jump) on frame 7 via stabilizer monkeypatch
+        if i == 7:
+            orig_proc = eyes.stabilizer.process
+            def _bad_vo_step(pulses, ts, bg=None):
+                eyes.stabilizer.T = eyes.cam_T + np.array([12.0, 10.0], dtype=np.float64)
+                return []
+            eyes.stabilizer.process = _bad_vo_step
+            try:
+                eyes.step(FramePacket(timestamp=t, surface_points_cam=surf_pts, surface_labels=surf_lbls, bg_flow=bg_flow))
+            finally:
+                eyes.stabilizer.process = orig_proc
+        else:
+            eyes.step(FramePacket(timestamp=t, surface_points_cam=surf_pts, surface_labels=surf_lbls, bg_flow=bg_flow))
+
+    assert eyes.stats["pose_jumps_rejected"] >= 1
+    assert abs(float(eyes.cam_T[0])) < 2.0, f"Camera X teleported despite VO jump gate: {eyes.cam_T}"
+    wall_vox = eyes.structure.confirmed_voxels("wall")
+    assert len(wall_vox) >= 10
+    assert float(np.max(np.abs(wall_vox[:, 0]))) < 5.0, "StructuralMap split/teleported on rejected VO jump!"
+
+
+def test_static_objects_do_not_get_false_velocity_under_camera_jitter():
+    """Fix 2c: static objects under +-0.35m camera jitter stay near 0 m/s; moving person keeps speed."""
+    rng = np.random.default_rng(99)
+    cfg = UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.65, min_det_conf=0.25)
+    eyes = UnifiedEyes(config=cfg)
+    cam_h = 1.50
+    chair_w = np.array([1.2, 0.45, 5.0], dtype=np.float64)
+    bottle_w = np.array([-0.8, 0.95, 4.2], dtype=np.float64)
+
+    for i in range(18):
+        t = i * 0.2
+        # Simulate jittery handheld camera trajectory entering a room
+        jitter_cam = np.array([0.32 * math.sin(i * 1.9), 0.25 * math.cos(i * 2.1)], dtype=np.float64)
+        R = _rot2(0.05 * math.sin(i * 1.3))
+        T_true = np.array([0.0, 0.20 * i], dtype=np.float64)
+        T_noisy = T_true + jitter_cam
+
+        # Static chair and bottle observed with additional world-jitter induced by camera pose noise
+        chair_c = _world_to_cam_pts(chair_w[None, :], R, T_true, cam_h)[0]
+        bottle_c = _world_to_cam_pts(bottle_w[None, :], R, T_true, cam_h)[0]
+        # Moving person walking steadily at 1.6 m/s in +Z
+        person_w = np.array([0.2, 0.85, 3.0 + 1.6 * t], dtype=np.float64)
+        person_c = _world_to_cam_pts(person_w[None, :], R, T_true, cam_h)[0]
+
+        dets = [
+            Detection3D(label="chair", center_cam=chair_c, half_extents=np.array([0.28, 0.45, 0.28]), confidence=0.80, track_hint=117, uncertainty_m=0.20),
+            Detection3D(label="bottle", center_cam=bottle_c, half_extents=np.array([0.05, 0.13, 0.05]), confidence=0.75, track_hint=135, uncertainty_m=0.20),
+            Detection3D(label="person", center_cam=person_c, half_extents=np.array([0.28, 0.85, 0.25]), confidence=0.85, track_hint=201, uncertainty_m=0.20),
+        ]
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=(R, np.array([T_noisy[0], T_noisy[1], cam_h]))))
+
+    confirmed = {o["label"]: o for o in eyes.confirmed_objects()}
+    assert {"chair", "bottle", "person"} <= set(confirmed.keys())
+    for static_lbl in ("chair", "bottle"):
+        v = confirmed[static_lbl]["velocity"]
+        speed = math.hypot(v[0], v[2])
+        assert speed < 0.35, f"Static {static_lbl} got false velocity {speed:.2f} m/s under camera jitter!"
+        assert confirmed[static_lbl]["static"] is True
+    pv = confirmed["person"]["velocity"]
+    assert math.hypot(pv[0], pv[2]) > 0.8, f"Truly moving person lost velocity: {pv}"
+
+
+def test_implausible_size_and_3d_overlap_track_deduplication():
+    """Fix 3: 0.60m static person rejected universally (seated person kept) + overlapping tracks merged."""
+    # 1) Canonical prior physical bounds
+    assert metric_plausibility("person", [0.43, 0.60, 0.43])["plausible"] is False  # reflection/torso crop
+    assert metric_plausibility("person", [0.50, 1.05, 0.50])["plausible"] is True   # seated adult / child
+    assert metric_plausibility("person", [0.55, 1.72, 0.45])["plausible"] is True   # standing adult
+    assert metric_plausibility("cat", [0.22, 0.30, 0.45])["plausible"] is True
+
+    # 2) UnifiedEyes rejects 0.60m person and deduplicates overlapping 3D static tracks
+    eyes = UnifiedEyes(UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.65, min_det_conf=0.25))
+    R = np.eye(2)
+    T = np.array([0.0, 0.0, 1.50])
+
+    # First confirm a real cabinet at [0.0, 0.60, 4.0] (size 1.0 x 1.2 x 0.8)
+    for i in range(5):
+        t = i * 0.2
+        dets = [
+            Detection3D(
+                label="cabinet",
+                center_cam=np.array([0.0, -0.90, 4.0]),
+                half_extents=np.array([0.50, 0.60, 0.40]),
+                confidence=0.88,
+                track_hint=1,
+            ),
+            # 0.60 m tall "person" (e.g. mirror upper-body reflection) right next to cabinet
+            Detection3D(
+                label="person",
+                center_cam=np.array([0.25, -0.90, 3.85]),
+                half_extents=np.array([0.215, 0.30, 0.215]),
+                confidence=0.85,
+                track_hint=60,
+            ),
+        ]
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=(R, T)))
+
+    confirmed = eyes.confirmed_objects()
+    assert len(confirmed) == 1 and confirmed[0]["label"] == "cabinet"
+    assert eyes.stats["rejected_implausible"] >= 5
+
+    # Now inject a second plausible-size track (e.g. a label-flipped "table") overlapping the same 3D volume
+    # on a later frame after creating it slightly offset so it forms a separate track, then drifts into overlap
+    for i in range(5, 10):
+        t = i * 0.2
+        # Offset initially on frame 5, then overlapping cabinet on frames 6-9
+        offset_x = 1.4 if i == 5 else 0.15
+        dets = [
+            Detection3D(
+                label="cabinet",
+                center_cam=np.array([0.0, -0.90, 4.0]),
+                half_extents=np.array([0.50, 0.60, 0.40]),
+                confidence=0.88,
+                track_hint=1,
+            ),
+            Detection3D(
+                label="table",
+                center_cam=np.array([offset_x, -0.90, 4.0]),
+                half_extents=np.array([0.45, 0.55, 0.38]),
+                confidence=0.60,
+                track_hint=2,
+            ),
+        ]
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=(R, T)))
+
+    confirmed_after = eyes.confirmed_objects()
+    assert len(confirmed_after) == 1 and confirmed_after[0]["label"] == "cabinet"
+    assert eyes.stats["intra_frame_dedup"] >= 1
+
+    # Also verify cross-track 3D deduplication when two existing tracks overlap in 3D volume
+    for i in range(10, 14):
+        t = i * 0.2
+        dets = [
+            Detection3D(
+                label="cabinet",
+                center_cam=np.array([0.0, -0.90, 4.0]),
+                half_extents=np.array([0.50, 0.60, 0.40]),
+                confidence=0.88,
+                track_hint=1,
+            ),
+            Detection3D(
+                label="table",
+                center_cam=np.array([2.4, -0.90, 4.0]),
+                half_extents=np.array([0.45, 0.55, 0.38]),
+                confidence=0.70,
+                track_hint=3,
+            ),
+        ]
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=(R, T)))
+    assert len(eyes.confirmed_objects()) == 2
+    # Simulate track drift into the cabinet's 3D volume and step once
+    table_tr = next(tr for tr in eyes.tracks.values() if tr.label == "table")
+    table_tr.kf.x[:3] = np.array([0.12, 0.60, 4.0], dtype=np.float64)
+    eyes.step(FramePacket(timestamp=14 * 0.2, detections=[], camera_pose_world=(R, T)))
+    assert eyes.stats["tracks_deduped"] >= 1
+    assert len(eyes.confirmed_objects()) == 1 and eyes.confirmed_objects()[0]["label"] == "cabinet"

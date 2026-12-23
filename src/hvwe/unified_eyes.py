@@ -61,6 +61,9 @@ class UnifiedEyesConfig:
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
+    cam_height_bounds: Tuple[float, float] = (0.40, 3.00)
+    max_cam_speed_mps: float = 6.0
+    max_cam_yaw_rad_s: float = 2.5
     min_struct_hits: int = 2
 
 
@@ -100,7 +103,7 @@ class _Kalman3D:
         p = np.asarray(pos, dtype=np.float64).reshape(3)
         self.x = np.array([p[0], p[1], p[2], 0.0, 0.0, 0.0], dtype=np.float64)
         s2 = max(0.04, float(pos_sigma)) ** 2
-        self.P = np.diag([s2, s2, s2, 1.0, 0.5, 1.0]).astype(np.float64)
+        self.P = np.diag([s2, s2, s2, 0.5, 0.25, 0.5]).astype(np.float64)
 
     def predict(self, dt: float, q_acc: float = 1.0) -> np.ndarray:
         dt = max(0.0, float(dt))
@@ -138,7 +141,7 @@ class _Kalman3D:
         s2 = max(0.04, float(meas_sigma)) ** 2
         self.x[:3] = p
         self.x[3:] = 0.0
-        self.P = np.diag([s2, s2, s2, 1.0, 0.5, 1.0]).astype(np.float64)
+        self.P = np.diag([s2, s2, s2, 0.5, 0.25, 0.5]).astype(np.float64)
 
     @property
     def pos(self) -> np.ndarray:
@@ -179,6 +182,7 @@ class WorldObjectTrack:
     essence_vector: Optional[np.ndarray] = None
     track_hints: Set[int] = field(default_factory=set)
     residuals: Deque[float] = field(default_factory=lambda: deque(maxlen=12))
+    pos_history: Deque[Tuple[float, np.ndarray]] = field(default_factory=lambda: deque(maxlen=15))
     pending_anomalies: List[Tuple[float, np.ndarray, float]] = field(default_factory=list)
     last_predicted_flag: int = 0
 
@@ -193,12 +197,40 @@ class WorldObjectTrack:
         return _sigmoid(self.confirm_lo)
 
     @property
+    def net_speed_xz(self) -> float:
+        """Net ground-plane speed over the observation window (robust against oscillatory jitter)."""
+        n = len(self.pos_history)
+        if n < 3:
+            return 0.0
+        t0 = float(self.pos_history[0][0])
+        t1 = float(self.pos_history[-1][0])
+        span = t1 - t0
+        if span < 0.35:
+            return 0.0
+        if n >= 4:
+            p0 = 0.5 * (self.pos_history[0][1] + self.pos_history[1][1])
+            p1 = 0.5 * (self.pos_history[-2][1] + self.pos_history[-1][1])
+        else:
+            p0 = self.pos_history[0][1]
+            p1 = self.pos_history[-1][1]
+        return float(math.hypot(float(p1[0] - p0[0]), float(p1[2] - p0[2])) / span)
+
+    @property
+    def history_span_s(self) -> float:
+        if len(self.pos_history) < 2:
+            return 0.0
+        return max(0.0, float(self.pos_history[-1][0] - self.pos_history[0][0]))
+
+    @property
     def is_static(self) -> bool:
         if self.hits >= 3 and self.static_lo >= SPRT_UP:
             return True
         if self.hits >= 4 and self.static_lo > 0.0:
             v_xz = math.hypot(float(self.kf.x[3]), float(self.kf.x[5]))
-            return v_xz < 0.35
+            if v_xz < 0.35:
+                return True
+        if self.hits >= 4 and self.history_span_s >= 0.60 and self.net_speed_xz < 0.25 and self.static_lo > -1.0:
+            return True
         return False
 
 
@@ -242,6 +274,9 @@ class UnifiedEyes:
         self.camera_trajectory: List[Tuple[float, float, float, float, float]] = []
         self._next_obj_id: int = 1
         self._t_prev: Optional[float] = None
+        self._last_pose_jump_rejected: bool = False
+        self._cam_jitter_m: float = 0.0
+        self._prev_cam_vel: np.ndarray = np.zeros(2, dtype=np.float64)
 
         self.stats: Dict[str, int] = {
             "frames": 0,
@@ -251,6 +286,8 @@ class UnifiedEyes:
             "rejected_implausible": 0,
             "rejected_depth": 0,
             "intra_frame_dedup": 0,
+            "tracks_deduped": 0,
+            "pose_jumps_rejected": 0,
             "tentative_created": 0,
             "tentative_rejected": 0,
             "confirmed_promoted": 0,
@@ -262,6 +299,9 @@ class UnifiedEyes:
 
     # ------------------------------------------------------------------ pose & geometry
     def _update_camera_pose(self, packet: FramePacket, dt: float) -> None:
+        prev_R = self.cam_R.copy()
+        prev_T = self.cam_T.copy()
+        self._last_pose_jump_rejected = False
         if packet.camera_pose_world is not None:
             R_in, T_in = packet.camera_pose_world
             R_arr = np.asarray(R_in, dtype=np.float64)
@@ -286,6 +326,11 @@ class UnifiedEyes:
             self.stabilizer.pose_input = (self.cam_R.copy(), self.cam_T.copy())
             if packet.bg_flow is not None:
                 self.stabilizer.process([], packet.timestamp, bg=packet.bg_flow)
+            if self._t_prev is not None and dt > 1e-3:
+                cur_vel = (self.cam_T - prev_T) / max(dt, 0.05)
+                accel_jump = float(np.linalg.norm(cur_vel - self._prev_cam_vel)) * dt
+                self._cam_jitter_m = 0.75 * self._cam_jitter_m + 0.25 * min(accel_jump, 1.5)
+                self._prev_cam_vel = cur_vel
             return
 
         self.cam_R3 = None
@@ -314,12 +359,43 @@ class UnifiedEyes:
                     )
                 )
             self.stabilizer.process(anchor_pulses, packet.timestamp, bg=packet.bg_flow)
-            self.cam_R = self.stabilizer.R.copy()
-            self.cam_T = self.stabilizer.T.copy()
-            if self.stabilizer.map.H_now is not None and 0.25 < self.stabilizer.map.H_now < 20.0:
-                self.cam_h = float(self.stabilizer.map.H_now)
-            elif self.stabilizer.map.H0 is not None and 0.25 < self.stabilizer.map.H0 < 20.0:
-                self.cam_h = float(self.stabilizer.map.H0)
+            prop_R = self.stabilizer.R.copy()
+            prop_T = self.stabilizer.T.copy()
+
+            # Universal VO step-size gating: reject single-frame pose teleports (e.g. dark->bright transitions)
+            step_dist = float(np.linalg.norm(prop_T - prev_T))
+            step_yaw = abs(math.remainder(_yaw_from_r2(prop_R) - _yaw_from_r2(prev_R), 2.0 * math.pi))
+            dt_eff = max(0.05, float(dt))
+            max_trans = max(0.80, float(self.cfg.max_cam_speed_mps) * dt_eff)
+            max_rot = max(0.35, float(self.cfg.max_cam_yaw_rad_s) * dt_eff)
+            if self._t_prev is not None and (step_dist > max_trans or step_yaw > max_rot):
+                self._last_pose_jump_rejected = True
+                self.stats["pose_jumps_rejected"] += 1
+                self.stabilizer.R = prev_R.copy()
+                self.stabilizer.T = prev_T.copy()
+                self.stabilizer.map.v *= 0.25
+                self.stabilizer.last_trel *= 0.25
+                self.cam_R = prev_R
+                self.cam_T = prev_T
+                self._cam_jitter_m = min(1.5, max(self._cam_jitter_m, 0.45))
+                return
+
+            self.cam_R = prop_R
+            self.cam_T = prop_T
+            if self._t_prev is not None:
+                cur_vel = (self.cam_T - prev_T) / dt_eff
+                accel_jump = float(np.linalg.norm(cur_vel - self._prev_cam_vel)) * dt_eff
+                self._cam_jitter_m = 0.75 * self._cam_jitter_m + 0.25 * min(accel_jump, 1.5)
+                self._prev_cam_vel = cur_vel
+
+            h_lo, h_hi = float(self.cfg.cam_height_bounds[0]), float(self.cfg.cam_height_bounds[1])
+            h_raw = None
+            if self.stabilizer.map.H_now is not None and h_lo <= self.stabilizer.map.H_now <= h_hi:
+                h_raw = float(self.stabilizer.map.H_now)
+            elif self.stabilizer.map.H0 is not None and h_lo <= self.stabilizer.map.H0 <= h_hi:
+                h_raw = float(self.stabilizer.map.H0)
+            if h_raw is not None:
+                self.cam_h = float(np.clip(0.85 * self.cam_h + 0.15 * h_raw, h_lo, h_hi))
 
     def cam_to_world(self, pts_cam: np.ndarray) -> np.ndarray:
         """Transform (..., 3) camera-frame points (x right, y up, z forward) to world (x, y up, z)."""
@@ -543,9 +619,11 @@ class UnifiedEyes:
                 self.stats["tracker_switches_absorbed"] += 1
             tr.track_hints.add(det["track_hint"])
 
-        innov = tr.kf.update(det["pos_w"], det["sigma"])
+        eff_sigma = float(math.hypot(det["sigma"], self._cam_jitter_m))
+        innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
+        tr.pos_history.append((t, det["pos_w"].copy()))
 
         # Robust EMA for 3D half-extents & metadata
         alpha_sz = 0.25 if tr.confirmed else 0.40
@@ -562,25 +640,41 @@ class UnifiedEyes:
         tr.in_view = True
         tr.last_predicted_flag = 0
 
-        # Staticness Bayesian update (ground-plane speed likelihood ratio)
+        # Early velocity damping under camera jitter when static prior holds and net displacement is small
+        if tr.hits <= 3 and tr.static_lo > 0.0:
+            tr.kf.x[3:] *= 0.50
+
+        # Staticness Bayesian update (ground-plane speed likelihood ratio, jitter & net-displacement aware)
         if tr.hits >= 3:
             vel = tr.kf.vel
-            lr = float(np.clip(speed_llr(float(vel[0]), float(vel[2]), tr.kf.vel_sigma), -3.0, 3.0))
+            v_xz = math.hypot(float(vel[0]), float(vel[2]))
+            v_net = tr.net_speed_xz
+            if tr.history_span_s >= 0.40 and v_net < 0.35 and v_xz > 1e-6:
+                scale_v = min(1.0, max(v_net, 0.35 * v_xz) / v_xz)
+                vx_eff, vz_eff = float(vel[0]) * scale_v, float(vel[2]) * scale_v
+            else:
+                vx_eff, vz_eff = float(vel[0]), float(vel[2])
+            eff_vel_sig = float(math.hypot(tr.kf.vel_sigma, self._cam_jitter_m / max(dt_seen, 0.1)))
+            lr = float(np.clip(speed_llr(vx_eff, vz_eff, eff_vel_sig), -3.0, 3.0))
             tr.static_lo = float(np.clip(tr.static_lo + 0.45 * lr, -8.0, 8.0))
             if tr.is_static:
-                # Gently damp residual velocity noise on confirmed static objects
-                tr.kf.x[3:] *= 0.25
+                # Damp residual velocity noise on confirmed static objects
+                tr.kf.x[3:] *= 0.20
+            elif tr.static_lo >= 0.0 and v_xz < 1.5 * eff_vel_sig and v_net < 0.35:
+                # Suppress transient velocity blow-up when speed is within camera-jitter uncertainty
+                tr.kf.x[3:] *= 0.35
 
         # Bayesian confirmation log-odds update (evidence weighted by quality * spatial coherence)
-        spatial_coh = math.exp(-0.5 * (innov_norm / max(0.35, det["sigma"])) ** 2)
+        spatial_coh = math.exp(-0.5 * (innov_norm / max(0.35, eff_sigma)) ** 2)
         p_ev = float(np.clip(0.50 + 0.42 * det["quality"] * spatial_coh, 0.52, 0.94))
         tr.confirm_lo = float(np.clip(tr.confirm_lo + _logit(p_ev), -6.0, 10.0))
 
-        # Promotion check: tentative -> confirmed
+        # Promotion check: tentative -> confirmed (re-verify track-level metric plausibility)
         if not tr.confirmed and tr.hits >= self.cfg.confirm_frames and tr.confirm_prob >= self.cfg.confirm_prob:
             med_res = float(np.median(tr.residuals)) if tr.residuals else 0.0
-            res_cap = max(0.85, 2.5 * max(det["sigma"], 0.25))
-            if med_res <= res_cap:
+            res_cap = max(0.85, 2.5 * max(eff_sigma, 0.25))
+            tr_plaus = metric_plausibility(tr.label, 2.0 * tr.half_extents)
+            if med_res <= res_cap and tr_plaus["plausible"] and float(tr_plaus["score"]) >= self.cfg.plausibility_min:
                 tr.confirmed = True
                 self.stats["confirmed_promoted"] += 1
 
@@ -611,6 +705,7 @@ class UnifiedEyes:
             essence_vector=det["essence_vector"],
             track_hints={det["track_hint"]} if det["track_hint"] is not None else set(),
         )
+        tr.pos_history.append((t, det["pos_w"].copy()))
         if self.cfg.confirm_frames <= 1 and tr.confirm_prob >= self.cfg.confirm_prob:
             tr.confirmed = True
             self.stats["confirmed_promoted"] += 1
@@ -652,6 +747,61 @@ class UnifiedEyes:
                     self.retired_objects.append(self._serialize_track(tr))
 
         for oid in to_remove:
+            self.tracks.pop(oid, None)
+
+    @staticmethod
+    def _aabb_containment_3d(
+        xyz_a: np.ndarray, size_a: np.ndarray, xyz_b: np.ndarray, size_b: np.ndarray
+    ) -> float:
+        """Intersection volume divided by the smaller AABB volume (in [0, 1])."""
+        sa = np.maximum(np.asarray(size_a, dtype=np.float64), 0.0)
+        sb = np.maximum(np.asarray(size_b, dtype=np.float64), 0.0)
+        min_vol = min(float(np.prod(sa)), float(np.prod(sb)))
+        if min_vol <= 1e-9:
+            return 0.0
+        lo = np.maximum(xyz_a - 0.5 * sa, xyz_b - 0.5 * sb)
+        hi = np.minimum(xyz_a + 0.5 * sa, xyz_b + 0.5 * sb)
+        inter = float(np.prod(np.maximum(0.0, hi - lo)))
+        return float(inter / min_vol)
+
+    def _deduplicate_tracks(self) -> None:
+        """Universal cross-track 3D overlap deduplication (higher-evidence track wins)."""
+        if len(self.tracks) <= 1:
+            return
+        ordered = sorted(
+            self.tracks.values(),
+            key=lambda tr: (int(tr.confirmed), tr.hits * tr.confidence_ema * tr.plausibility_ema, tr.confirm_prob),
+            reverse=True,
+        )
+        kept: List[WorldObjectTrack] = []
+        drop_ids: List[int] = []
+        for cand in ordered:
+            c_pos = cand.kf.pos
+            c_size = 2.0 * cand.half_extents
+            c_rad = float(np.max(cand.half_extents))
+            c_vel = np.zeros(3) if cand.is_static else cand.kf.vel
+            merged = False
+            for keep in kept:
+                k_pos = keep.kf.pos
+                k_size = 2.0 * keep.half_extents
+                k_rad = float(np.max(keep.half_extents))
+                k_vel = np.zeros(3) if keep.is_static else keep.kf.vel
+                # Never merge two tracks with clearly different motions
+                if (not keep.is_static or not cand.is_static) and float(np.linalg.norm(k_vel - c_vel)) > 0.8:
+                    continue
+                iou = aabb_iou_3d(k_pos, k_size, c_pos, c_size)
+                cont = self._aabb_containment_3d(k_pos, k_size, c_pos, c_size)
+                dist = float(np.linalg.norm(k_pos - c_pos))
+                close_lim = min(0.55, 0.55 * min(k_rad, c_rad) + 0.15)
+                if iou >= max(0.20, self.cfg.assoc_iou_3d) or cont >= 0.45 or dist <= close_lim:
+                    keep.track_hints.update(cand.track_hints)
+                    drop_ids.append(cand.obj_id)
+                    self.stats["tracks_deduped"] += 1
+                    merged = True
+                    break
+            if not merged:
+                kept.append(cand)
+        for oid in drop_ids:
             self.tracks.pop(oid, None)
 
     # ------------------------------------------------------------------ main universal step
@@ -700,9 +850,9 @@ class UnifiedEyes:
             (round(t, 3), round(float(cam_p[0]), 3), round(float(cam_p[1]), 3), round(float(cam_p[2]), 3), round(_yaw_from_r2(self.cam_R), 4))
         )
 
-        # 3. Integrate structural 3D environment geometry (always on, world frame)
+        # 3. Integrate structural 3D environment geometry (skip on rejected VO pose jumps!)
         struct_upd = {"occupied_updates": 0, "free_updates": 0}
-        if packet.surface_points_cam is not None and len(packet.surface_points_cam) > 0:
+        if not self._last_pose_jump_rejected and packet.surface_points_cam is not None and len(packet.surface_points_cam) > 0:
             pts_cam = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3)
             finite = np.all(np.isfinite(pts_cam), axis=1)
             depth_ok = finite & (pts_cam[:, 2] >= 0.25) & (pts_cam[:, 2] <= self.cfg.max_depth_m)
@@ -716,13 +866,14 @@ class UnifiedEyes:
         # 4. Pre-filter detections (confidence + metric plausibility + intra-frame 3D dedup)
         dets = self._prepare_detections(packet.detections)
 
-        # 5. Geometry-first association & Bayesian confirmation gate
+        # 5. Geometry-first association, Bayesian confirmation gate & cross-track 3D dedup
         matched, unmatched = self._associate(dets, t, dt)
         for oid, di in matched.items():
             self._update_track(self.tracks[oid], dets[di], t)
         for di in unmatched:
             self._create_tentative(dets[di], t)
         self._handle_unmatched_tracks(set(matched.keys()), t)
+        self._deduplicate_tracks()
 
         # 6. Emit ONLY confirmed 3D world objects to RightHemisphere
         world_pulses = self._build_confirmed_pulses(t)

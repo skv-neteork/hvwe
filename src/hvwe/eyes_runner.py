@@ -79,7 +79,8 @@ from hvwe.contracts import SensoryPulse, EyeRequestQueue, PolarUncertainty
 from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, floor_point, height_from_depth, pitch_roll, rc2w_from_up, rot_zoom_from_homography,
                               to_pixel, up_from_pitch_roll, up_from_vps, vanishing_points, vertical_plane_point)
 from hvwe.ego_motion import SceneStabilizer
-from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, KNOWN_SIZE
+from hvwe.eyes import build_universal_vocab
+from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
 from hvwe.sdk import RightHemisphere
 from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 from hvwe_adapters.vision_yolo_clip import BackgroundFlow
@@ -150,8 +151,7 @@ _wall_share = float(np.mean([m['wall'].mean() for m in _probe_masks]))
 _ceil_share = float(np.mean([m['ceiling'].mean() for m in _probe_masks]))
 print(f"[СРЕДА 4 кадра] sky={_sky_share:.3f} nature={_nat_share:.3f} street={_str_share:.3f} indoor={_ind_share:.3f} wall={_wall_share:.3f} ceil={_ceil_share:.3f}")
 
-IS_NATURE = bool((_nat_share > 0.08 and _nat_share > _ind_share * 1.5 and _ceil_share < 0.03) or (_sky_share + _nat_share > 0.12 and _ind_share < 0.05 and _str_share < 0.05))
-OUTDOOR = bool(_sky_share > 0.025 or _str_share > 0.05 or IS_NATURE or (_nat_share > _ind_share and _ceil_share < 0.02)) if od == 'auto' else (od == '1')     # пространство первым: небо в кадре -> улица
+OUTDOOR = bool(_sky_share > 0.025 or _str_share > 0.05 or (_nat_share > _ind_share and _ceil_share < 0.02)) if od == 'auto' else (od == '1')     # пространство первым: небо/дорога -> Outdoor depth checkpoint
 DEPTH_ID = E('HVWE_DEPTH_ID', 'depth-anything/Depth-Anything-V2-Metric-' + ('Outdoor' if OUTDOOR else 'Indoor') + '-Base-hf')
 dproc = AutoImageProcessor.from_pretrained(DEPTH_ID)
 dnet = AutoModelForDepthEstimation.from_pretrained(DEPTH_ID, torch_dtype=torch.float16 if DEV == 'cuda' else torch.float32).to(DEV).eval()
@@ -173,34 +173,10 @@ TRK = os.path.join(WORK, 'botsort_reid.yaml')
 open(TRK, 'w').write(open(os.path.join(_tdir, 'botsort.yaml')).read().replace('with_reid: False', 'with_reid: True'))
 pose_net = YOLO(CFG['pose'])
 obj_net = YOLO(CFG['yolo'])
-def _parse_cls(val):
-    if not val: return []
-    if isinstance(val, (list, tuple)): return [str(x).strip() for x in val if str(x).strip()]
-    s = str(val).strip()
-    if s.startswith('['):
-        import ast
-        try: return [str(x).strip() for x in ast.literal_eval(s) if str(x).strip()]
-        except Exception: pass
-    return [x.strip() for x in s.split(',') if x.strip()]
-
-OUTV = ['car', 'truck', 'bus', 'bicycle', 'motorcycle', 'dog', 'bench', 'backpack', 'door', 'trash can']
-WILDV = ['bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'monkey', 'lion', 'tiger', 'deer', 'fox', 'wolf', 'animal']
-INV = ['chair', 'table', 'desk', 'sofa', 'cabinet', 'door', 'backpack', 'handbag', 'bottle', 'tv', 'bench', 'box', 'trash can']
-
-_ovr_all = _parse_cls(E('HVWE_E3_CLASSES', ''))
-_ovr_out = _parse_cls(E('HVWE_E3_OUT_CLASSES', ''))
-_ovr_in  = _parse_cls(E('HVWE_E3_IN_CLASSES', ''))
-_extra   = _parse_cls(E('HVWE_VIDEO_EXTRA', ''))
-
-if _ovr_all:
-    _base_v = _ovr_all
-elif IS_NATURE and OUTDOOR:
-    _base_v = _ovr_out if _ovr_out else (WILDV + ['person', 'backpack'])
-elif OUTDOOR:
-    _base_v = _ovr_out if _ovr_out else (['person'] + OUTV)
-else:
-    _base_v = _ovr_in if _ovr_in else (['person'] + INV)
-VOCAB = list(dict.fromkeys(_base_v + _extra))
+VOCAB = build_universal_vocab(
+    classes=E('HVWE_E3_CLASSES', ''),
+    extra_classes=E('HVWE_VIDEO_EXTRA', ''),
+)
 RUN_BALL = False
 obj_net.set_classes(VOCAB)
 ball_net = None
@@ -278,13 +254,15 @@ def floor_pixels(fmask, boxes, n=600, seed=0):
     return xs * 2 + 1, ys * 2 + 1
 
 
+_CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 CX, CY = W / 2.0, H / 2.0
 GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': []}
 g0 = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY)
+g0_eq = _CLAHE.apply(g0)
 D0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB))
 segs0 = floor_segments(g0, m0['floor'])
 MAX_ROLL = float(E('HVWE_MAX_ROLL', '12.0'))
-vps0 = vanishing_points(segs0) if (len(segs0) >= 8 and not (IS_NATURE and _wall_share < 0.04)) else []
+vps0 = vanishing_points(segs0) if len(segs0) >= 8 else []
 # ---------------------------------------------------------------- камера на месте или движется? (невязка модели «только поворот»)
 def lk_homography(g1, g2, mask=None, n=400):
     p0 = cv2.goodFeaturesToTrack(g1, n, 0.01, 7, mask=mask)
@@ -300,7 +278,7 @@ def lk_homography(g1, g2, mask=None, n=400):
     return Hm, float(inl.mean()), int(inl.sum())
 
 
-pre, prev_g, k_, feet_s, head_s, lean_s = [], g0, 0, [], [], []
+pre, prev_g, k_, feet_s, head_s, lean_s = [], g0_eq, 0, [], [], []
 step_f = max(1, int(round(FPS_V / CFG['fps'])))
 fr = first
 while len(pre) < CFG['calib_frames']:
@@ -318,7 +296,7 @@ while len(pre) < CFG['calib_frames']:
         ok, fr = cap.read()
     if not ok:
         break
-    g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+    g = _CLAHE.apply(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
     Hm, inr, _n = lk_homography(prev_g, g)
     if Hm is not None:
         pre.append((inr, rot_zoom_from_homography(Hm, F_PX, CX, CY)[2]))
@@ -363,9 +341,10 @@ if abs(_r0) > MAX_ROLL or not (-5.0 < _p0 < 80.0):
     RC0 = rc2w_from_up(UP0)
     GEO['fallback'].append(f'roll_clamped_from_{_r0:.1f}deg')
 us, vs = floor_pixels(m0['floor'], [])
-H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX, CX, CY, RC0) if len(us) else None
+_h_bounds = (0.40, 3.00) if not FIXED else (0.30, 30.0)
+H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX, CX, CY, RC0, bounds=_h_bounds) if len(us) else None
 GEO['h_src'] = 'mono depth of floor'
-if H_CAM is None or not (0.3 < H_CAM < 60.0):
+if H_CAM is None or not (_h_bounds[0] <= H_CAM <= _h_bounds[1]):
     H_CAM, GEO['h_src'] = CFG['h_default'], 'default'; GEO['fallback'].append('height')
 
 
@@ -485,7 +464,7 @@ cort_route_totals = {'threat_physics': 0, 'social_utility': 0, 'novelty_sleep': 
 detail_attached_hits = 0
 detail_crop_items = 0
 queue, bgf = EyeRequestQueue(), BackgroundFlow()
-cam = CamRot(g0, RC0, F_PX) if FIXED else None
+cam = CamRot(g0_eq, RC0, F_PX) if FIXED else None
 RC, FT = RC0, F_PX
 OBJ_BASE, BALL_BASE = 1_000_000, 2_000_000
 floor, masks, last_seg, force_geo = None, m0, -1e9, True
@@ -613,7 +592,7 @@ try:
                     lay = None
                 _cam_pose_override = None
                 if FIXED:
-                    RC, FT = cam.step(gray, lay)
+                    RC, FT = cam.step(_CLAHE.apply(gray), lay)
                     _cam_pose_override = (yaw2(RC), np.array([0.0, 0.0, H_CAM], dtype=np.float64))
                     unified.fov_half_tan = (W / 2.0) / FT
                     stab.fov_half_tan = (W / 2.0) / FT
@@ -637,8 +616,10 @@ try:
                     fpts = np.stack([(us - CX) * z / FT, (CY - vs) * z / FT, z], 1)[kz]
                     fl = fit_floor(fpts)
                     floor = ({'n': (0.85*floor['n']+0.15*fl['n'])/np.linalg.norm(0.85*floor['n']+0.15*fl['n']), 'd': 0.85*floor['d']+0.15*fl['d'], 'cam_h': 0.9*floor['cam_h']+0.1*fl['cam_h']} if (fl and floor) else (fl or floor))
-                    if floor is not None and 0.25 < floor['cam_h'] < 20.0:
-                        unified.cam_h = float(floor['cam_h'])
+                    if floor is not None:
+                        _h_lo, _h_hi = EYES_CFG.cam_height_bounds
+                        if _h_lo <= floor['cam_h'] <= _h_hi:
+                            unified.cam_h = float(np.clip(0.85 * unified.cam_h + 0.15 * float(floor['cam_h']), _h_lo, _h_hi))
                     bg = bgf.step(rgb, D, [tuple(b) for b in ab], FT)
                     if bg is not None and len(fpts) >= 12:
                         bg = tuple(bg[:8]) + (fpts,)
@@ -685,12 +666,24 @@ try:
                 for b, cl, c, oid in zip(oboxes, ocls, oconf, oids):
                     x1, y1, x2, y2 = b
                     ks = KNOWN_SIZE.get(cl)
-                    on_floor = cl not in ('basketball hoop', 'hoop', 'door')
-                    L = lift(0.5 * (x1 + x2), y2, D) if on_floor else None
+                    uc = 0.5 * (x1 + x2)
+                    L_fl = lift(uc, y2, D)
+                    X_d, Pw_d, hgt_d, dist_d = lift_depth(uc, 0.5 * (y1 + y2), D)
+                    _, _, h_bot, _ = lift_depth(uc, min(H - 1.0, float(y2)), D)
+                    _fm = masks.get('floor') if masks is not None else None
+                    _bot_on_fm = bool(_fm[int(np.clip(y2 / 2, 0, _fm.shape[0] - 1)), int(np.clip(uc / 2, 0, _fm.shape[1] - 1))]) if _fm is not None else None
+                    on_floor = is_object_on_floor(
+                        floor_dist=(L_fl[2] if L_fl is not None else None),
+                        depth_dist=dist_d,
+                        bottom_height_above_floor=h_bot,
+                        bottom_on_floor_mask=_bot_on_fm,
+                        size_kind=(ks[0] if ks else None),
+                    )
+                    L = L_fl if on_floor else None
                     if L is not None:
                         X, Pw, dist, sg = L
                     else:
-                        X, Pw, hgt, dist = lift_depth(0.5 * (x1 + x2), 0.5 * (y1 + y2), D); sg = 0.06 + 0.1 * dist
+                        X, Pw, hgt, dist = X_d, Pw_d, hgt_d, dist_d; sg = 0.06 + 0.1 * dist
                     wm, hm = (x2 - x1) * dist / FT, (y2 - y1) * dist / FT
                     if ks and c >= CFG['size_conf']:
                         meas = {'height': hm, 'len': max(wm, hm), 'diam': wm}.get(ks[0])
@@ -1134,7 +1127,7 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
          world=world_arm, eyes=eyes_arm, doors=len(stab.exit_zones), look_for_hits=look_hits,
          requests_issued=dict(queue.issued), ball_detections=ball_dets, ball_points=len(traj[ball]) if ball is not None else 0, passes=passes,
          timing_s={k_: round(v, 1) for k_, v in timing.items()},
-         is_nature=IS_NATURE,
+         is_nature=False,
          run_ball=RUN_BALL,
          vocab=VOCAB,
          unified_eyes=unified.summary(),

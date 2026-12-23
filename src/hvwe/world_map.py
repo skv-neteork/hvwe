@@ -123,7 +123,8 @@ class VectorMap:
         if len(P) < 8:
             return None, "меньше 8 точек с глубиной вне рамок объектов"
         P = P * (self.zmap(P[:, 2]) / np.maximum(P[:, 2], 1e-3))[:, None]
-        low = P[P[:, 1] < 0]
+        low_near = P[(P[:, 1] < 0) & (P[:, 2] <= 12.0)]
+        low = low_near if len(low_near) >= 12 else P[P[:, 1] < 0]
         if len(low) < 8:
             return None, "меньше 8 точек ниже оси камеры"
         tolk = float(np.clip(self.k_d, 0.1, 0.4))
@@ -246,6 +247,10 @@ class VectorMap:
         x = z_pred + g * innov
         if dt > 0:
             self.v = self.v + (g ** 2 / (2 - g)) * innov / dt
+            v_lin = float(np.hypot(self.v[0], self.v[1]))
+            if v_lin > 8.0:
+                self.v[:2] *= 8.0 / v_lin
+            self.v[2] = float(np.clip(self.v[2], -3.0, 3.0))
         self.P = (1 - g) * Pp
         self.P_lost = np.zeros(3) if ok else self.P_lost + (Pp - self.P)
         if ok:
