@@ -539,6 +539,31 @@ class StructuralMap:
             return np.zeros((0, 3), dtype=np.float64)
         return np.asarray(keys, dtype=np.float64) * self.voxel_size
 
+    def is_free_at(self, pos_world: Sequence[float], radius_m: float = 0.0) -> bool:
+        """Return True if the voxel(s) at pos_world have been actively carved as free space."""
+        p = np.asarray(pos_world, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(p)):
+            return False
+        q = self._quantize(p)
+        key = (int(q[0]), int(q[1]), int(q[2]))
+        lo = self.cells.get(key)
+        if lo is not None and lo >= self.occ_lo_thresh:
+            return False
+        if lo is not None and lo <= self.free_lo_thresh:
+            return True
+        if radius_m > 0.0:
+            free_cnt = 0
+            for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                nk = (key[0] + dx, key[1] + dy, key[2] + dz)
+                nlo = self.cells.get(nk)
+                if nlo is not None and nlo >= self.occ_lo_thresh:
+                    return False
+                if nlo is not None and nlo <= self.free_lo_thresh:
+                    free_cnt += 1
+            if free_cnt >= 3:
+                return True
+        return False
+
     def traversable_footprint(self) -> np.ndarray:
         """World (x, z) centres of confirmed walkable free space (excluding occupied wall columns)."""
         wall_xz = set()

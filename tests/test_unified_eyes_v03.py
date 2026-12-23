@@ -745,3 +745,179 @@ def test_implausible_size_and_3d_overlap_track_deduplication():
     eyes.step(FramePacket(timestamp=14 * 0.2, detections=[], camera_pose_world=(R, T)))
     assert eyes.stats["tracks_deduped"] >= 1
     assert len(eyes.confirmed_objects()) == 1 and eyes.confirmed_objects()[0]["label"] == "cabinet"
+
+
+def test_confirmed_static_persistence_and_distinct_tracks_not_merged():
+    """Iter 3 Fix 1: confirmed static tracks persist out of view & under occlusion; distinct ones are not merged."""
+    cfg = UnifiedEyesConfig(
+        fps=5.0,
+        voxel_size_m=0.25,
+        confirm_frames=3,
+        confirm_prob=0.65,
+        min_det_conf=0.25,
+        max_miss_in_view=6,
+        ghost_sigma_max=3.0,
+    )
+    eyes = UnifiedEyes(config=cfg)
+    cam_h = 1.50
+    R0 = np.eye(2)
+    T0 = np.array([0.0, 0.0, cam_h])
+
+    # Two distinct parked cars separated by ~2.8 m whose slightly inflated AABBs moderately overlap (IoU ~0.25)
+    car_a = np.array([-1.4, 0.75, 5.5], dtype=np.float64)
+    car_b = np.array([1.4, 0.75, 5.8], dtype=np.float64)
+    he_inflated = np.array([1.95, 0.85, 2.35], dtype=np.float64)  # 3.9 x 1.7 x 4.7 m (plausible car, overlapping X)
+
+    for i in range(5):
+        t = i * 0.2
+        dets = [
+            Detection3D(
+                label="car",
+                center_cam=car_a - np.array([0.0, cam_h, 0.0]),
+                half_extents=he_inflated,
+                confidence=0.85,
+                track_hint=10,
+                uncertainty_m=0.20,
+            ),
+            Detection3D(
+                label="car",
+                center_cam=car_b - np.array([0.0, cam_h, 0.0]),
+                half_extents=he_inflated,
+                confidence=0.82,
+                track_hint=20,
+                uncertainty_m=0.20,
+            ),
+        ]
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=(R0, T0)))
+
+    confirmed = eyes.confirmed_objects()
+    assert len(confirmed) == 2, f"Distinct confirmed static cars must NOT be merged, got: {confirmed}"
+    assert all(o["static"] is True for o in confirmed)
+    assert eyes.stats["tracks_deduped"] == 0
+
+    # Phase 2: In-view occlusion / detector dropout for 15 frames (> max_miss_in_view=6) with NO free-space contradiction
+    for i in range(5, 20):
+        t = i * 0.2
+        eyes.step(FramePacket(timestamp=t, detections=[], camera_pose_world=(R0, T0)))
+    assert len(eyes.confirmed_objects()) == 2, "Confirmed static cars must not retire on misses without free-space contradiction"
+    assert eyes.stats["confirmed_retired"] == 0
+
+    # Phase 3: Camera turns away and drives 30 m into another area (40 frames = 8 s out of view)
+    R_away = _rot2(math.pi)
+    for i in range(20, 60):
+        t = i * 0.2
+        T_away = np.array([0.0, -0.75 * (i - 19), cam_h], dtype=np.float64)
+        eyes.step(FramePacket(timestamp=t, detections=[], camera_pose_world=(R_away, T_away)))
+    after_leave = eyes.confirmed_objects()
+    assert len(after_leave) == 2, f"Confirmed static cars disappeared after camera left area: {after_leave}"
+    assert all(o["in_view"] is False for o in after_leave)
+    assert eyes.stats["confirmed_retired"] == 0
+
+    # Phase 4: Camera returns and actively observes free space right through car_a's position for >= max_miss_in_view frames
+    cam_pos = np.array([0.0, cam_h, 0.0], dtype=np.float64)
+    ray_dir = car_a - cam_pos
+    behind_center = cam_pos + 1.8 * ray_dir
+    behind_car_a = np.array(
+        [behind_center + np.array([dx, dy, 0.0]) for dx in (-0.25, 0.0, 0.25) for dy in (-0.25, 0.0, 0.25)],
+        dtype=np.float64,
+    )
+    surf_cam = behind_car_a - cam_pos[None, :]
+    for i in range(60, 72):
+        t = i * 0.2
+        eyes.step(
+            FramePacket(
+                timestamp=t,
+                detections=[],
+                surface_points_cam=surf_cam,
+                surface_labels=["wall"] * len(surf_cam),
+                camera_pose_world=(R0, T0),
+            )
+        )
+    remaining = eyes.confirmed_objects()
+    assert len(remaining) == 1, f"Actively contradicted static car should retire while uncontradicted car stays: {remaining}"
+    assert eyes.stats["confirmed_retired"] == 1
+    assert remaining[0]["xyz"][0] > 0.0  # car_b remains
+
+
+def test_online_depth_scale_calibration_inflated_and_calibrated():
+    """Iter 3 Fix 2: online depth_scale_factor corrects ~2.5x inflated depth and stays ~1.0 on calibrated depth."""
+    # Part A: ~2.5x systematically inflated monocular depth (e.g. dark outdoor scene)
+    inflate = 2.5
+    cfg = UnifiedEyesConfig(
+        fps=5.0,
+        voxel_size_m=0.25,
+        confirm_frames=3,
+        confirm_prob=0.65,
+        min_det_conf=0.25,
+        max_depth_m=60.0,
+    )
+    eyes_dark = UnifiedEyes(config=cfg)
+    cam_h = 1.50
+    R = np.eye(2)
+    T = np.array([0.0, 0.0, cam_h])
+
+    true_car_cam = np.array([1.2, -0.75, 6.0], dtype=np.float64)
+    true_car_he = np.array([0.95, 0.75, 2.25], dtype=np.float64)  # 4.5 m length -> 11.25 m when 2.5x inflated!
+    true_wall_cam = np.array(
+        [[x, y, 8.0] for x in np.linspace(-2.0, 2.0, 5) for y in (-0.5, 0.0, 0.5)],
+        dtype=np.float64,
+    )
+
+    for i in range(18):
+        t = i * 0.2
+        # Feed 2.5x inflated detection and 2.5x inflated structural surface points
+        dets = [
+            Detection3D(
+                label="car",
+                center_cam=true_car_cam * inflate,
+                half_extents=true_car_he * inflate,
+                confidence=0.82,
+                track_hint=7,
+                uncertainty_m=0.25 * inflate,
+            ),
+        ]
+        eyes_dark.step(
+            FramePacket(
+                timestamp=t,
+                detections=dets,
+                surface_points_cam=true_wall_cam * inflate,
+                surface_labels=["wall"] * len(true_wall_cam),
+                camera_pose_world=(R, T),
+            )
+        )
+
+    assert 0.35 <= eyes_dark.depth_scale_factor <= 0.46, (
+        f"Expected depth_scale_factor ~0.40 for 2.5x inflated depth, got {eyes_dark.depth_scale_factor}"
+    )
+    confirmed = eyes_dark.confirmed_objects()
+    assert len(confirmed) == 1 and confirmed[0]["label"] == "car", (
+        f"Inflated car should be recovered & confirmed after online scale calibration, got: {confirmed}"
+    )
+    # Confirmed car world Z should be near true 6.0 m (not 15.0 m!)
+    assert abs(confirmed[0]["xyz"][2] - 6.0) < 1.5, f"Calibrated car Z off: {confirmed[0]['xyz']}"
+    # StructuralMap walls should also reflect calibrated ~8.0 m depth (not 20.0 m!)
+    walls = eyes_dark.structure.confirmed_voxels("wall")
+    assert len(walls) >= 5
+    assert float(np.median(walls[:, 2])) < 11.0, f"StructuralMap walls were not depth-scaled: median Z={np.median(walls[:, 2])}"
+    # Exported scene graph & summary must report depth_scale_factor and history
+    sg = eyes_dark.export_scene_graph()
+    sm = eyes_dark.summary()
+    assert abs(sg["depth_scale_factor"] - eyes_dark.depth_scale_factor) < 1e-3
+    assert abs(sm["depth_scale_factor"] - eyes_dark.depth_scale_factor) < 1e-3
+    assert len(sg["depth_scale_history"]) >= 2
+
+    # Part B: Well-calibrated indoor depth (1.0x) must stay ~1.0
+    eyes_indoor = UnifiedEyes(config=cfg)
+    indoor_dets = [
+        Detection3D(label="chair", center_cam=np.array([-1.0, -1.0, 3.0]), half_extents=np.array([0.28, 0.45, 0.28]), confidence=0.85, track_hint=1),
+        Detection3D(label="desk", center_cam=np.array([1.2, -1.0, 4.0]), half_extents=np.array([0.65, 0.38, 0.35]), confidence=0.82, track_hint=2),
+        Detection3D(label="cabinet", center_cam=np.array([0.0, -0.6, 5.0]), half_extents=np.array([0.45, 0.75, 0.35]), confidence=0.80, track_hint=3),
+        Detection3D(label="backpack", center_cam=np.array([-0.5, -1.2, 2.5]), half_extents=np.array([0.18, 0.24, 0.14]), confidence=0.78, track_hint=4),
+    ]
+    for i in range(10):
+        eyes_indoor.step(FramePacket(timestamp=i * 0.2, detections=indoor_dets, camera_pose_world=(R, T)))
+
+    assert 0.95 <= eyes_indoor.depth_scale_factor <= 1.05, (
+        f"Well-calibrated indoor scene should keep depth_scale_factor ~1.0, got {eyes_indoor.depth_scale_factor}"
+    )
+    assert len(eyes_indoor.confirmed_objects()) == 4

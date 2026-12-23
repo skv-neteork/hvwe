@@ -927,7 +927,7 @@ try:
                     us = unified.summary()
                     log(f't={t - VSTART:6.1f}s ядро {n_core} | подтверждено {us["confirmed_objects"]} (отсеяно кандидатов {us["stats"]["tentative_rejected"]}, '
                         f'сбоев {us["stats"]["glitches_rejected"]}) | структура {us["structure"]["confirmed_occupied"]} вокс / {us["structure"]["free_area_m2"]} м² | '
-                        f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f}')
+                        f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f} ds={unified.depth_scale_factor:.2f}')
         ok, frame = cap.read()
         frame = frame if ok else None
 except Exception:
@@ -1123,7 +1123,8 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
                        people_samples=GEO.get('people_samples'), cam_h_m=round(float(H_CAM if FIXED else (floor['cam_h'] if floor else 0)), 2), h_src=GEO['h_src'],
                        fallback=GEO['fallback'] or None, cam_bad_frames=cam.bad if cam else None, cam_rekeys=cam.rekeys if cam else None,
                        cam_orb_resets=cam.orb_ok if cam else None),
-         scale=scale_src, scale_objects=dict(scale_used), stature_median_2s=med(stats_), pose_rejected=pose_rejected,
+         scale=scale_src, scale_objects=dict(scale_used), depth_scale_factor=round(float(unified.depth_scale_factor), 4),
+         depth_scale_history=[list(x) for x in unified.depth_scale_history], stature_median_2s=med(stats_), pose_rejected=pose_rejected,
          world=world_arm, eyes=eyes_arm, doors=len(stab.exit_zones), look_for_hits=look_hits,
          requests_issued=dict(queue.issued), ball_detections=ball_dets, ball_points=len(traj[ball]) if ball is not None else 0, passes=passes,
          timing_s={k_: round(v, 1) for k_, v in timing.items()},
