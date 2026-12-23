@@ -8,7 +8,7 @@
 Всё универсально: ничего про баскетбол; движется ли камера, решает невязка модели «только поворот».
 """
 import math
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -218,3 +218,38 @@ def calibrate_from_people(feet, heads, cx, cy, W, H, f_fixed=None, f0=None, roll
         return fixed
     free = search(list(W * np.exp(np.linspace(math.log(0.4), math.log(3.0), 15))))
     return free if free[2] < 0.5 * fixed[2] else fixed          # фокус меняем, только если вертикали явно это требуют
+
+
+def classify_camera_motion(
+    samples: Sequence[Tuple[float, float]],
+    min_inlier_ratio: float = 0.75,
+    max_rot_residual: float = 0.035,
+    min_samples: int = 3,
+) -> dict:
+    """Distinguish a stationary pan/tilt/zoom camera from a translating (moving) camera.
+
+    `samples` is a sequence of `(homography_inlier_ratio, rot_zoom_orthogonality_residual)`.
+    A stationary camera must satisfy BOTH high homography inlier consensus AND low
+    pure-rotation residual; parallax from camera translation violates at least one.
+    """
+    valid = [
+        (float(inl), float(res))
+        for inl, res in (samples or ())
+        if math.isfinite(float(inl)) and math.isfinite(float(res))
+    ]
+    if len(valid) < int(min_samples):
+        return {
+            "fixed": False,
+            "median_inlier_ratio": float(np.median([a for a, _ in valid])) if valid else 0.0,
+            "median_residual": float(np.median([b for _, b in valid])) if valid else 1.0,
+            "n_samples": len(valid),
+        }
+    med_inl = float(np.median([a for a, _ in valid]))
+    med_res = float(np.median([b for _, b in valid]))
+    is_fixed = bool(med_inl >= float(min_inlier_ratio) and med_res <= float(max_rot_residual))
+    return {
+        "fixed": is_fixed,
+        "median_inlier_ratio": round(med_inl, 4),
+        "median_residual": round(med_res, 4),
+        "n_samples": len(valid),
+    }

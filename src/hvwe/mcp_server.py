@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from .sdk import RightHemisphere
 
 SERVER_NAME = "hvwe-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS_SPEC: List[Dict[str, Any]] = [

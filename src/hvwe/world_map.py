@@ -11,7 +11,8 @@ a8: векторная 3D-карта мира как трафарет (frame-to-
 относительно ожидаемой (скользящее среднее), размер карты — кратен числу точек в кадре.
 """
 import math
-from typing import Optional
+from collections import deque
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -366,3 +367,296 @@ class VectorMap:
                 "cam_height_why": (max(self.H_why, key=self.H_why.get) + f" — в {max(self.H_why.values())} из {self.H_tries} кадров") if self.H_why else None,
                 "depth_calib_on": self.cal_on, "world_scale": self.s, "zmap_5_10_20_40": [round(float(v), 2) for v in self.zmap(np.array([5.0, 10.0, 20.0, 40.0]))],
                 "depth_calib_gain": float(np.mean(self.cal_pq[-50:])) if self.cal_pq else None}
+
+
+_SURFACE_KINDS = ("floor", "wall", "ceiling", "structure")
+
+
+class StructuralMap:
+    """Sparse 3D world-frame structural occupancy & free-space map (pure NumPy).
+
+    Fuses multi-frame surface points (floor, walls, ceiling, static structure) into
+    Bayesian occupancy log-odds voxels and carves traversable free space along camera rays.
+    Operates independently of dynamic object detections so empty rooms/corridors still
+    produce readable 3D geometry and traversable corridors.
+    """
+
+    def __init__(
+        self,
+        voxel_size_m: float = 0.20,
+        min_hits: int = 2,
+        occ_lo_thresh: float = 0.85,
+        free_lo_thresh: float = -0.45,
+        l_occ: float = 0.90,
+        l_free: float = 0.35,
+        l_min: float = -3.0,
+        l_max: float = 5.0,
+    ) -> None:
+        self.voxel_size = max(0.05, float(voxel_size_m))
+        self.min_hits = max(1, int(min_hits))
+        self.occ_lo_thresh = float(occ_lo_thresh)
+        self.free_lo_thresh = float(free_lo_thresh)
+        self.l_occ = float(l_occ)
+        self.l_free = float(l_free)
+        self.l_min = float(l_min)
+        self.l_max = float(l_max)
+
+        self.cells: Dict[Tuple[int, int, int], float] = {}
+        self.hits: Dict[Tuple[int, int, int], int] = {}
+        self.surface_votes: Dict[Tuple[int, int, int], Dict[str, int]] = {}
+        self.free_xz_hits: Dict[Tuple[int, int], int] = {}
+        self.frames: int = 0
+
+    def _quantize(self, pts: np.ndarray) -> np.ndarray:
+        return np.rint(np.asarray(pts, dtype=np.float64) / self.voxel_size).astype(np.int32)
+
+    @staticmethod
+    def _infer_surface_kind(y_world: float, raw_label: Optional[str]) -> str:
+        if raw_label:
+            lb = str(raw_label).strip().lower()
+            if lb in ("floor", "ground", "road", "sidewalk", "stairs"):
+                return "floor"
+            if lb in ("ceil", "ceiling"):
+                return "ceiling"
+            if lb in ("wall", "door", "window", "structure"):
+                return "wall"
+        if y_world <= 0.22:
+            return "floor"
+        if y_world >= 2.30:
+            return "ceiling"
+        return "wall"
+
+    def integrate_points(
+        self,
+        cam_pos_world: Sequence[float],
+        points_world: np.ndarray,
+        surface_labels: Optional[Sequence[Optional[str]]] = None,
+        carve_free: bool = True,
+        max_ray_m: float = 20.0,
+        max_ray_steps: int = 40,
+    ) -> Dict[str, int]:
+        """Integrate one frame of world-frame surface points and carve free-space rays."""
+        pts = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
+        if len(pts) == 0:
+            return {"occupied_updates": 0, "free_updates": 0}
+        cam = np.asarray(cam_pos_world, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(cam)):
+            return {"occupied_updates": 0, "free_updates": 0}
+
+        finite = np.all(np.isfinite(pts), axis=1)
+        pts = pts[finite]
+        if len(pts) == 0:
+            return {"occupied_updates": 0, "free_updates": 0}
+        if surface_labels is not None:
+            labels_list: List[Optional[str]] = [
+                surface_labels[i] for i, ok in enumerate(finite) if ok
+            ]
+        else:
+            labels_list = [None] * len(pts)
+
+        self.frames += 1
+        vs = self.voxel_size
+        q_pts = self._quantize(pts)
+
+        # Deduplicate per frame so multiple pixels hitting one voxel count as 1 frame hit.
+        frame_occ: Dict[Tuple[int, int, int], str] = {}
+        ray_targets: List[np.ndarray] = []
+        for idx, (key_arr, p, raw_lbl) in enumerate(zip(q_pts, pts, labels_list)):
+            key = (int(key_arr[0]), int(key_arr[1]), int(key_arr[2]))
+            surf = self._infer_surface_kind(float(p[1]), raw_lbl)
+            if key not in frame_occ:
+                frame_occ[key] = surf
+                ray_targets.append(p)
+
+        occ_updates = 0
+        for key, surf in frame_occ.items():
+            self.cells[key] = min(self.l_max, self.cells.get(key, 0.0) + self.l_occ)
+            self.hits[key] = self.hits.get(key, 0) + 1
+            votes = self.surface_votes.setdefault(key, {})
+            votes[surf] = votes.get(surf, 0) + 1
+            occ_updates += 1
+
+        free_updates = 0
+        if carve_free and ray_targets:
+            frame_free: set = set()
+            frame_free_xz: set = set()
+            targets = np.asarray(ray_targets, dtype=np.float64)
+            vecs = targets - cam[None, :]
+            dists = np.linalg.norm(vecs, axis=1)
+            for p, v, d in zip(targets, vecs, dists):
+                if d < 1.5 * vs or d > max_ray_m:
+                    continue
+                n_steps = min(max_ray_steps, max(1, int((d - 1.2 * vs) / vs)))
+                if n_steps <= 0:
+                    continue
+                ts = np.linspace(vs / d, max(vs / d, (d - 1.2 * vs) / d), n_steps)
+                rpts = cam[None, :] + ts[:, None] * v[None, :]
+                rq = np.rint(rpts / vs).astype(np.int32)
+                for rx, ry, rz in rq:
+                    rk = (int(rx), int(ry), int(rz))
+                    if rk not in frame_occ:
+                        frame_free.add(rk)
+                        yw = rk[1] * vs
+                        if 0.15 <= yw <= 2.20:
+                            frame_free_xz.add((rk[0], rk[2]))
+
+            for rk in frame_free:
+                self.cells[rk] = max(self.l_min, self.cells.get(rk, 0.0) - self.l_free)
+                free_updates += 1
+            for xz in frame_free_xz:
+                self.free_xz_hits[xz] = self.free_xz_hits.get(xz, 0) + 1
+
+        return {"occupied_updates": occ_updates, "free_updates": free_updates}
+
+    def voxel_surface(self, key: Tuple[int, int, int]) -> str:
+        votes = self.surface_votes.get(key)
+        if not votes:
+            return self._infer_surface_kind(key[1] * self.voxel_size, None)
+        return max(votes.items(), key=lambda kv: kv[1])[0]
+
+    def _confirmed_keys(self, surface: Optional[str] = None) -> List[Tuple[int, int, int]]:
+        out = []
+        for k, lo in self.cells.items():
+            if lo >= self.occ_lo_thresh and self.hits.get(k, 0) >= self.min_hits:
+                if surface is None or self.voxel_surface(k) == surface:
+                    out.append(k)
+        return out
+
+    def confirmed_voxels(self, surface: Optional[str] = None) -> np.ndarray:
+        keys = self._confirmed_keys(surface=surface)
+        if not keys:
+            return np.zeros((0, 3), dtype=np.float64)
+        return np.asarray(keys, dtype=np.float64) * self.voxel_size
+
+    def free_voxels(self) -> np.ndarray:
+        keys = [k for k, lo in self.cells.items() if lo <= self.free_lo_thresh]
+        if not keys:
+            return np.zeros((0, 3), dtype=np.float64)
+        return np.asarray(keys, dtype=np.float64) * self.voxel_size
+
+    def traversable_footprint(self) -> np.ndarray:
+        """World (x, z) centres of confirmed walkable free space (excluding occupied wall columns)."""
+        wall_xz = set()
+        for k in self._confirmed_keys(surface="wall"):
+            yw = k[1] * self.voxel_size
+            if 0.20 <= yw <= 2.10:
+                wall_xz.add((k[0], k[2]))
+        floor_xz = {(k[0], k[2]) for k in self._confirmed_keys(surface="floor")}
+        free_xz = {
+            xz for xz, cnt in self.free_xz_hits.items()
+            if cnt >= self.min_hits and xz not in wall_xz
+        }
+        walkable = (free_xz | (floor_xz - wall_xz))
+        if not walkable:
+            return np.zeros((0, 2), dtype=np.float64)
+        return np.asarray(sorted(walkable), dtype=np.float64) * self.voxel_size
+
+    def export_structural_boxes(self, min_voxels: int = 2, max_boxes: int = 64) -> List[Dict[str, Any]]:
+        """Cluster confirmed wall/structure voxels into compact 3D AABB primitives for workspace planning."""
+        wall_keys = set(self._confirmed_keys(surface="wall")) | set(self._confirmed_keys(surface="structure"))
+        if not wall_keys:
+            return []
+        visited = set()
+        clusters: List[List[Tuple[int, int, int]]] = []
+        nbrs = (
+            (1, 0, 0), (-1, 0, 0),
+            (0, 1, 0), (0, -1, 0),
+            (0, 0, 1), (0, 0, -1),
+        )
+        for seed in sorted(wall_keys):
+            if seed in visited:
+                continue
+            comp: List[Tuple[int, int, int]] = []
+            q = deque([seed])
+            visited.add(seed)
+            while q:
+                cur = q.popleft()
+                comp.append(cur)
+                cx, cy, cz = cur
+                for dx, dy, dz in nbrs:
+                    nk = (cx + dx, cy + dy, cz + dz)
+                    if nk in wall_keys and nk not in visited:
+                        visited.add(nk)
+                        q.append(nk)
+            if len(comp) >= int(min_voxels):
+                clusters.append(comp)
+
+        clusters.sort(key=len, reverse=True)
+        boxes: List[Dict[str, Any]] = []
+        vs = self.voxel_size
+        for idx, comp in enumerate(clusters[:max_boxes]):
+            arr = np.asarray(comp, dtype=np.float64) * vs
+            lo = arr.min(axis=0) - 0.5 * vs
+            hi = arr.max(axis=0) + 0.5 * vs
+            center = 0.5 * (lo + hi)
+            size = np.maximum(hi - lo, vs)
+            boxes.append({
+                "id": f"struct_wall_{idx}",
+                "label": "wall",
+                "xyz": [round(float(x), 3) for x in center],
+                "size": [round(float(x), 3) for x in size],
+                "movable": False,
+                "structural": True,
+                "voxels": int(len(comp)),
+            })
+        return boxes
+
+    def rescale(self, k: float) -> None:
+        """Rescale world geometry by factor k (e.g. after metric scale refinement)."""
+        k = float(k)
+        if not math.isfinite(k) or k <= 0.0 or abs(k - 1.0) < 1e-6:
+            return
+        new_cells: Dict[Tuple[int, int, int], float] = {}
+        new_hits: Dict[Tuple[int, int, int], int] = {}
+        new_votes: Dict[Tuple[int, int, int], Dict[str, int]] = {}
+        for (ix, iy, iz), lo in self.cells.items():
+            nk = (int(round(ix * k)), int(round(iy * k)), int(round(iz * k)))
+            new_cells[nk] = float(np.clip(max(new_cells.get(nk, lo), lo), self.l_min, self.l_max))
+            new_hits[nk] = new_hits.get(nk, 0) + self.hits.get((ix, iy, iz), 0)
+            if (ix, iy, iz) in self.surface_votes:
+                dst = new_votes.setdefault(nk, {})
+                for s, c in self.surface_votes[(ix, iy, iz)].items():
+                    dst[s] = dst.get(s, 0) + c
+        new_free_xz: Dict[Tuple[int, int], int] = {}
+        for (ix, iz), cnt in self.free_xz_hits.items():
+            nxz = (int(round(ix * k)), int(round(iz * k)))
+            new_free_xz[nxz] = new_free_xz.get(nxz, 0) + cnt
+        self.cells, self.hits, self.surface_votes, self.free_xz_hits = (
+            new_cells, new_hits, new_votes, new_free_xz
+        )
+
+    def summary(self) -> Dict[str, Any]:
+        counts = {k: 0 for k in _SURFACE_KINDS}
+        confirmed = self._confirmed_keys()
+        for k in confirmed:
+            s = self.voxel_surface(k)
+            counts[s] = counts.get(s, 0) + 1
+        free_n = sum(1 for lo in self.cells.values() if lo <= self.free_lo_thresh)
+        walk = self.traversable_footprint()
+        free_area = float(len(walk)) * (self.voxel_size ** 2)
+        if confirmed:
+            pts = np.asarray(confirmed, dtype=np.float64) * self.voxel_size
+            bmin = [round(float(x), 3) for x in pts.min(axis=0)]
+            bmax = [round(float(x), 3) for x in pts.max(axis=0)]
+        else:
+            bmin, bmax = None, None
+        span_xz = None
+        if len(walk) >= 2:
+            wmin, wmax = walk.min(axis=0), walk.max(axis=0)
+            span_xz = [round(float(wmax[0] - wmin[0] + self.voxel_size), 3),
+                       round(float(wmax[1] - wmin[1] + self.voxel_size), 3)]
+        boxes = self.export_structural_boxes()
+        return {
+            "voxel_size_m": self.voxel_size,
+            "frames": int(self.frames),
+            "total_voxels": int(len(self.cells)),
+            "confirmed_occupied": int(len(confirmed)),
+            "confirmed_free": int(free_n),
+            "counts_by_surface": counts,
+            "traversable_cells": int(len(walk)),
+            "free_area_m2": round(free_area, 3),
+            "traversable_span_xz_m": span_xz,
+            "bounds_min": bmin,
+            "bounds_max": bmax,
+            "structural_boxes_count": int(len(boxes)),
+        }

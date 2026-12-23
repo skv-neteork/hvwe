@@ -34,11 +34,14 @@ if any(c in VIDEO for c in '*?['):
 if not VIDEO or not os.path.exists(VIDEO):
     raise SystemExit('задай os.environ["HVWE_VIDEO"] — путь к ролику (нет: %r)' % VIDEO)
 VSTART, VSEC = float(E('HVWE_VIDEO_START', '0') or 0), float(E('HVWE_VIDEO_SEC', '0') or 0)
+EYES_CFG = None
 CFG = dict(fps=float(E('HVWE_E3_FPS', '5')), seg_s=float(E('HVWE_E3_SEG_S', '2')), fov=float(E('HVWE_E3_FOV', '70')),
-           blink_every=int(E('HVWE_E3_BLINK_EVERY', '0')), blur_ratio=0.25, calib_frames=25, free_f=E('HVWE_E3_FREE_F', '1') == '1', size_conf=0.4, scale_n=10, scale_s=30.0, budget=4, look_conf=0.08, pose_conf=0.25, obj_conf=0.15,
-           eyes_only=E('HVWE_E3_EYES_ONLY', '0') == '1', horizons=(0.2, 0.5, 1.0), confirm_n=2, ghost_sigma=6.0, px_err=2.0,
-           fixed_inl=0.7, fixed_res=0.05, rekey_every=5, rekey_max=50, pitch_default=15.0, h_default=4.0, posture_max=2.5,
-           ball_conf=0.05, ball_imgsz=640,
+           blink_every=int(E('HVWE_E3_BLINK_EVERY', '0')), blur_ratio=0.25, calib_frames=25, free_f=E('HVWE_E3_FREE_F', '1') == '1', size_conf=0.4, scale_n=10, scale_s=30.0, budget=4, look_conf=0.15, pose_conf=0.35, obj_conf=float(E('HVWE_E3_MIN_CONF', '0.25')),
+           eyes_only=E('HVWE_E3_EYES_ONLY', '0') == '1', horizons=(0.2, 0.5, 1.0), confirm_n=int(E('HVWE_E3_CONFIRM_FRAMES', '3')), ghost_sigma=6.0, px_err=2.0,
+           fixed_inl=0.75, fixed_res=0.035, rekey_every=5, rekey_max=50, pitch_default=15.0, h_default=1.5, posture_max=2.5,
+           voxel_size=float(E('HVWE_E3_VOXEL_SIZE', '0.20')), confirm_prob=float(E('HVWE_E3_CONFIRM_PROB', '0.65')),
+           max_miss=int(E('HVWE_E3_MAX_MISS', '10')), assoc_dist=float(E('HVWE_E3_ASSOC_DIST', '1.20')),
+           plaus_min=float(E('HVWE_E3_PLAUS_MIN', '0.20')),
            ocr=E('HVWE_E3_OCR', '0') == '1', vlm=E('HVWE_E3_VLM', '0') == '1',
            pose=E('HVWE_E3_POSE', 'yolov8m-pose.pt'), yolo=E('HVWE_YOLO', 'yolov8x-worldv2.pt'),
            seg=E('HVWE_E3_SEG', 'nvidia/segformer-b1-finetuned-ade-512-512'))
@@ -73,13 +76,14 @@ if DEV == 'cuda':
     torch.cuda.empty_cache()
 
 from hvwe.contracts import SensoryPulse, EyeRequestQueue, PolarUncertainty
-from hvwe.camera_geom import (calibrate_from_people, floor_point, height_from_depth, pitch_roll, rc2w_from_up, rot_zoom_from_homography,
+from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, floor_point, height_from_depth, pitch_roll, rc2w_from_up, rot_zoom_from_homography,
                               to_pixel, up_from_pitch_roll, up_from_vps, vanishing_points, vertical_plane_point)
 from hvwe.ego_motion import SceneStabilizer
 from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, KNOWN_SIZE
 from hvwe.sdk import RightHemisphere
+from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 from hvwe_adapters.vision_yolo_clip import BackgroundFlow
-log('ядро hvwe a13b | устройство', DEV, '| видео', os.path.basename(VIDEO), '| выход', OUT)
+log('ядро hvwe v0.3.0 unified-eyes | устройство', DEV, '| видео', os.path.basename(VIDEO), '| выход', OUT)
 
 # ---------------------------------------------------------------- модели (глаза)
 from ultralytics import YOLO
@@ -179,10 +183,9 @@ def _parse_cls(val):
         except Exception: pass
     return [x.strip() for x in s.split(',') if x.strip()]
 
-SPORT = ['basketball hoop', 'bench', 'chair', 'backpack', 'handbag', 'bottle', 'door']
-OUTV = ['car', 'bicycle', 'motorcycle', 'dog', 'umbrella', 'bench', 'backpack', 'handbag', 'door', 'trash can']
+OUTV = ['car', 'truck', 'bus', 'bicycle', 'motorcycle', 'dog', 'bench', 'backpack', 'door', 'trash can']
 WILDV = ['bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'monkey', 'lion', 'tiger', 'deer', 'fox', 'wolf', 'animal']
-INV = ['chair', 'table', 'sofa', 'door', 'backpack', 'handbag', 'bottle', 'tv', 'bench']
+INV = ['chair', 'table', 'desk', 'sofa', 'cabinet', 'door', 'backpack', 'handbag', 'bottle', 'tv', 'bench', 'box', 'trash can']
 
 _ovr_all = _parse_cls(E('HVWE_E3_CLASSES', ''))
 _ovr_out = _parse_cls(E('HVWE_E3_OUT_CLASSES', ''))
@@ -196,14 +199,11 @@ elif IS_NATURE and OUTDOOR:
 elif OUTDOOR:
     _base_v = _ovr_out if _ovr_out else (['person'] + OUTV)
 else:
-    _base_v = _ovr_in if _ovr_in else (['person'] + SPORT + INV)
+    _base_v = _ovr_in if _ovr_in else (['person'] + INV)
 VOCAB = list(dict.fromkeys(_base_v + _extra))
-RUN_BALL = bool(E('HVWE_RUN_BALL', 'auto') == '1' or (E('HVWE_RUN_BALL', 'auto') == 'auto' and not IS_NATURE and any('hoop' in c or 'ball' in c for c in VOCAB)))
+RUN_BALL = False
 obj_net.set_classes(VOCAB)
 ball_net = None
-if RUN_BALL:
-    ball_net = YOLO(CFG['yolo'])
-    ball_net.set_classes(['basketball', 'sports ball', 'ball'])
 log(f'кадр {W}x{H}, {FPS_V:.1f} к/с, f={F_PX:.0f}px | {"улица" if OUTDOOR else "помещение"} | глубина {DEPTH_ID.split("/")[-1]} | словарь {VOCAB}')
 
 # ---------------------------------------------------------------- приметы (подпись) — дешёвые признаки рамки
@@ -323,7 +323,8 @@ while len(pre) < CFG['calib_frames']:
     if Hm is not None:
         pre.append((inr, rot_zoom_from_homography(Hm, F_PX, CX, CY)[2]))
     prev_g = g
-FIXED = bool(pre) and float(np.median([a for a, _ in pre])) >= 0.60 and (0.005 < float(np.median([b for _, b in pre])) < CFG['fixed_res'] or float(np.median([a for a, _ in pre])) < 0.92)
+_cam_motion = classify_camera_motion(pre, min_inlier_ratio=CFG['fixed_inl'], max_rot_residual=CFG['fixed_res'])
+FIXED = bool(_cam_motion['fixed'])
 if E('HVWE_E3_CAMERA', 'auto') in ('fixed', 'moving'):
     FIXED = E('HVWE_E3_CAMERA') == 'fixed'
 cap.set(cv2.CAP_PROP_POS_MSEC, VSTART * 1000.0)
@@ -421,9 +422,24 @@ def yaw2(rc):
     return np.array([[fz, fx], [-fx, fz]])
 
 
-# ---------------------------------------------------------------- главный цикл: глаза на каждом кадре, ядро — с частотой CFG['fps']
-stab = SceneStabilizer(size_blend=0.0, fov_half_tan=(W / 2.0) / F_PX, ghost_sigma_max=CFG['ghost_sigma'])
-stab.confirm_n = CFG['confirm_n']
+# ---------------------------------------------------------------- главный цикл: единые 3D-глаза v0.3.0
+EYES_CFG = UnifiedEyesConfig(
+    fps=CFG['fps'],
+    fov_deg=CFG['fov'],
+    voxel_size_m=CFG['voxel_size'],
+    confirm_frames=CFG['confirm_n'],
+    confirm_prob=CFG['confirm_prob'],
+    min_det_conf=CFG['obj_conf'],
+    max_miss_in_view=CFG['max_miss'],
+    ghost_sigma_max=CFG['ghost_sigma'],
+    assoc_dist_m=CFG['assoc_dist'],
+    plausibility_min=CFG['plaus_min'],
+    max_depth_m=ZMAX,
+    cam_height_m=H_CAM,
+)
+unified = UnifiedEyes(config=EYES_CFG, hemisphere=None)
+stab = unified.stabilizer
+stab.fov_half_tan = (W / 2.0) / F_PX
 DB_WORLD = E('HVWE_DB_PATH', os.path.join(E('HVWE_OUT', '/content/drive/MyDrive/hvwe_vsibench'), 'hvwe_world.db'))
 hemisphere = RightHemisphere(memory_path=DB_WORLD, vector_dim=512, dt=1.0 / max(1.0, float(CFG.get('fps', E('HVWE_E3_FPS', '5.0')))))
 _topo_win_ess = collections.deque(maxlen=10)
@@ -444,11 +460,9 @@ if hasattr(hemisphere, 'hippocampus'):
 _topo_room_ess = []
 _topo_room_bps = set()
 _topo_diff_streak = 0
-_VOX_SZ = 0.15
-_VOX_CLS = {'wall': 1, 'floor': 2, 'ceil': 3, 'ceiling': 3, 'ground': 4, 'stairs': 5}
-_space_voxels = {}
+_VOX_SZ = float(EYES_CFG.voxel_size_m)
+_VOX_CLS = {'wall': 1, 'floor': 2, 'ceiling': 3, 'structure': 1}
 _space_sky = {}
-_vox_frame_i = 0
 callosum_llm = None
 probed_classes = {}
 callosum_ms_total = 0.0
@@ -545,7 +559,7 @@ try:
             lap_med = lv if lap_med is None else 0.95 * lap_med + 0.05 * lv
             if (CFG['blink_every'] and n_core % CFG['blink_every'] == 0) or lv < CFG['blur_ratio'] * lap_med:
                 if not CFG['eyes_only']:
-                    stab.blink(t)                                  # моргание: кадр без данных, мир живёт прогнозом
+                    unified.step(FramePacket(timestamp=t, is_blur=True))   # моргание: мир живёт прогнозом
                 n_blink += 1
             else:
                 a = time.time()
@@ -553,26 +567,6 @@ try:
                     masks, last_seg, force_geo = segment(rgb), t, False
                     timing['segment'] += time.time() - a; a = time.time()
                 D = depth(rgb) * scale
-                _vox_frame_i += 1
-                if os.environ.get('HVWE_BUILD_VOXELS', '0') == '1' and masks is not None and (_vox_frame_i % 2 == 1):
-                    _vsid = int(getattr(hemisphere, 'current_space_id', 1) or 1)
-                    _vmap = _space_voxels.setdefault(_vsid, {})
-                    if 'sky' in masks and float(masks['sky'].mean()) > 0.05:
-                        _space_sky[_vsid] = True
-                    for _mname, _cid in _VOX_CLS.items():
-                        _mm = masks.get(_mname)
-                        if _mm is None or not _mm.any():
-                            continue
-                        _ys, _xs = np.where(_mm[::16, ::16])
-                        for _my, _mx in zip(_ys, _xs):
-                            _u, _v = float(_mx * 32), float(_my * 32)
-                            try:
-                                _Xv, _, _, _dv = lift_depth(_u, _v, D)
-                            except Exception:
-                                continue
-                            if 0.35 < _dv < 8.5 and np.all(np.isfinite(_Xv)) and -0.3 <= float(_Xv[1]) <= 3.2:
-                                _vk = (int(round(float(_Xv[0]) / _VOX_SZ)), int(round(float(_Xv[1]) / _VOX_SZ)), int(round(float(_Xv[2]) / _VOX_SZ)), _cid)
-                                _vmap[_vk] = _vmap.get(_vk, 0) + 1
                 timing['depth'] += time.time() - a; a = time.time()
                 ob = orr.boxes
                 ab = ob.xyxy.cpu().numpy() if ob is not None and len(ob) else np.zeros((0, 4))
@@ -583,29 +577,49 @@ try:
                 boxes, pconf, pids = ab[isp], aconf[isp], aids[isp]
                 oboxes, oconf, oids = ab[~isp], aconf[~isp], aids[~isp]
                 ocls = [c_ for c_, f_ in zip(acls, isp) if not f_]
+                # Структурные 3D-точки среды (пол, стены, потолок) в координатах камеры — всегда активны
+                _surf_pts, _surf_lbls = [], []
+                if masks is not None:
+                    _vsid = int(getattr(hemisphere, 'current_space_id', 1) or 1)
+                    if 'sky' in masks and float(masks['sky'].mean()) > 0.05:
+                        _space_sky[_vsid] = True
+                    _obj_mask = np.zeros(masks['floor'].shape, dtype=bool)
+                    for x1, y1, x2, y2 in ab:
+                        _obj_mask[max(0, int(y1) // 2):int(y2) // 2 + 1, max(0, int(x1) // 2):int(x2) // 2 + 1] = True
+                    for _sname in ('floor', 'wall', 'ceiling'):
+                        _mm = masks.get(_sname)
+                        if _mm is None or not _mm.any():
+                            continue
+                        _clean_m = _mm & (~_obj_mask)
+                        _ys, _xs = np.where(_clean_m[::12, ::12])
+                        if not len(_ys):
+                            continue
+                        _u = (_xs * 24 + 1).astype(np.float64).clip(0, W - 1)
+                        _v = (_ys * 24 + 1).astype(np.float64).clip(0, H - 1)
+                        _z = D[_v.astype(int), _u.astype(int)].astype(np.float64)
+                        _ok = (_z > 0.35) & (_z < 0.9 * ZMAX)
+                        if not np.any(_ok):
+                            continue
+                        _u, _v, _z = _u[_ok], _v[_ok], _z[_ok]
+                        _pts_c = np.stack([(_u - CX) * _z / FT, (CY - _v) * _z / FT, _z], axis=1)
+                        _surf_pts.append(_pts_c)
+                        _surf_lbls.extend([_sname] * len(_pts_c))
+                _surf_arr = np.vstack(_surf_pts) if _surf_pts else None
                 # поза камеры: только по пространству (пол/стены/потолок), без людей и предметов
                 lay = cv2.resize((masks['floor'] | masks['wall'] | masks['ceiling']).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) * 255
                 for x1, y1, x2, y2 in ab:
                     lay[max(0, int(y1) - 4):int(y2) + 4, max(0, int(x1) - 4):int(x2) + 4] = 0
                 if lay.mean() < 255 * 0.05:
                     lay = None
+                _cam_pose_override = None
                 if FIXED:
                     RC, FT = cam.step(gray, lay)
-                    stab.pose_input = (yaw2(RC), np.zeros(2))
+                    _cam_pose_override = (yaw2(RC), np.array([0.0, 0.0, H_CAM], dtype=np.float64))
+                    unified.fov_half_tan = (W / 2.0) / FT
                     stab.fov_half_tan = (W / 2.0) / FT
                 timing['camera'] += time.time() - a; a = time.time()
                 pr = pose_net.predict(frame, classes=[0], conf=CFG['pose_conf'], verbose=False)[0]   # скелеты — к рамкам людей по IoU
                 timing['pose'] += time.time() - a; a = time.time()
-                bl = []                                             # мяч: две половины кадра с увеличением, низкий порог
-                for xa_ in (0, W // 2 - W // 8):
-                    tile = frame[:, xa_:xa_ + W // 2 + W // 8]
-                    rb = ball_net.predict(tile, conf=CFG['ball_conf'], imgsz=CFG['ball_imgsz'], verbose=False)[0] if RUN_BALL else None
-                    if rb is not None and rb.boxes is not None:
-                        for bb, cc in zip(rb.boxes.xyxy.cpu().numpy(), rb.boxes.conf.cpu().numpy()):
-                            if (bb[2] - bb[0]) < 0.08 * W:
-                                bl.append((bb + [xa_, 0, xa_, 0], float(cc)))
-                bl = sorted(bl, key=lambda x: -x[1])[:2]
-                timing['ball'] += time.time() - a; a = time.time()
                 pk = pr.keypoints.data.cpu().numpy() if pr.boxes is not None and len(pr.boxes) and pr.keypoints is not None else np.zeros((0, 17, 3))
                 pb = pr.boxes.xyxy.cpu().numpy() if len(pk) else np.zeros((0, 4))
                 kps = []
@@ -623,12 +637,14 @@ try:
                     fpts = np.stack([(us - CX) * z / FT, (CY - vs) * z / FT, z], 1)[kz]
                     fl = fit_floor(fpts)
                     floor = ({'n': (0.85*floor['n']+0.15*fl['n'])/np.linalg.norm(0.85*floor['n']+0.15*fl['n']), 'd': 0.85*floor['d']+0.15*fl['d'], 'cam_h': 0.9*floor['cam_h']+0.1*fl['cam_h']} if (fl and floor) else (fl or floor))
+                    if floor is not None and 0.25 < floor['cam_h'] < 20.0:
+                        unified.cam_h = float(floor['cam_h'])
                     bg = bgf.step(rgb, D, [tuple(b) for b in ab], FT)
                     if bg is not None and len(fpts) >= 12:
                         bg = tuple(bg[:8]) + (fpts,)
                 else:
                     bg, fl = None, True
-                pulses, po_map, raw_now = [], {}, {}
+                pulses, dets_3d, po_map, raw_now = [], [], {}, {}
                 for b, kp, pid, c in zip(boxes, kps, pids, pconf):
                     x1, y1, x2, y2 = b
                     foot = None
@@ -652,9 +668,16 @@ try:
                             k3 = np.stack([(kp[:, 0] - CX) * zz / FT, (CY - kp[:, 1]) * zz / FT, np.full(17, zz)], 1)
                             po = posture(k3, kp[:, 2], floor)
                         if po and po['posture_h'] and (po['posture_h'] > CFG['posture_max'] or (po['stature'] and po['posture_h'] > 1.2 * po['stature'])):
-                            po = None; pose_rejected += 1                      # поза противоречит телу — отбросить
+                            po = None; pose_rejected += 1
                     hm = (po['posture_h'] if po and po['posture_h'] else (y2 - y1) * dist / FT)
-                    pl = _pulse(pid, X, (wm / 2, hm / 2, wm / 2), 'person', c, signature(frame, b, kp))
+                    sig_v = signature(frame, b, kp)
+                    center_c = np.array([X[0], X[1] + 0.5 * hm, X[2]], dtype=np.float64)
+                    dets_3d.append(Detection3D(
+                        label='person', center_cam=center_c, half_extents=np.array([wm / 2, hm / 2, wm / 2], dtype=np.float64),
+                        confidence=float(c), track_hint=int(pid), uncertainty_m=float(sg), essence_vector=sig_v,
+                        bbox_2d=(float(x1), float(y1), float(x2), float(y2)),
+                    ))
+                    pl = _pulse(pid, X, (wm / 2, hm / 2, wm / 2), 'person', c, sig_v)
                     pl.uncertainty = PolarUncertainty('ground', (sg, sg, sg))
                     pulses.append(pl); po_map[int(pid)] = po
                     edge = x1 < 0.02 * W or x2 > 0.98 * W or y1 < 0.02 * H or y2 > 0.98 * H
@@ -669,36 +692,27 @@ try:
                     else:
                         X, Pw, hgt, dist = lift_depth(0.5 * (x1 + x2), 0.5 * (y1 + y2), D); sg = 0.06 + 0.1 * dist
                     wm, hm = (x2 - x1) * dist / FT, (y2 - y1) * dist / FT
-                    if ks and c >= CFG['size_conf']:                 # масштаб по предметам известного размера (не по росту людей)
+                    if ks and c >= CFG['size_conf']:
                         meas = {'height': hm, 'len': max(wm, hm), 'diam': wm}.get(ks[0])
                         if ks[0] == 'h_above_floor':
                             meas = lift_depth(0.5 * (x1 + x2), y1, D)[2]
                         if meas and meas > 0:
                             if max(x2 - x1, y2 - y1) >= 24: kscale.append((meas, ks[1])); scale_used[cl] += 1
-                    if cl == 'door' and c >= CFG['size_conf']:       # дверь — место выхода из мира
+                    if cl == 'door' and c >= CFG['size_conf']:
                         Ld = lift(0.5 * (x1 + x2), y2, D)
                         if Ld is not None:
                             wd = Ld[1] if Ld[1] is not None else world_of(np.array([Ld[0][0], Ld[0][2]]))
                             if all(math.hypot(wd[0] - d[0], wd[1] - d[1]) > 1.0 for d in stab.exit_zones):
                                 stab.exit_zones.append((float(wd[0]), float(wd[1]), max(0.8, wm)))
+                    center_c = np.array([X[0], X[1] + (0.5 * hm if L is not None else 0.0), X[2]], dtype=np.float64)
+                    dets_3d.append(Detection3D(
+                        label=cl, center_cam=center_c, half_extents=np.array([wm / 2, hm / 2, wm / 2], dtype=np.float64),
+                        confidence=float(c), track_hint=int(OBJ_BASE + oid), uncertainty_m=float(sg),
+                        bbox_2d=(float(x1), float(y1), float(x2), float(y2)),
+                    ))
                     pl = _pulse(OBJ_BASE + oid, X, (wm / 2, hm / 2, wm / 2), cl, c)
                     pl.uncertainty = PolarUncertainty('ground', (sg, sg, sg))
                     pulses.append(pl)
-                cur_b = []
-                for bb, cc in bl:                                    # мяч: номер — по близости к прошлому кадру (ядро проверит физикой)
-                    u, v = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
-                    near = [(math.hypot(u - pu, v - pv), i_) for pu, pv, i_ in balls_prev]
-                    bid = min(near)[1] if near and min(near)[0] < 0.12 * W else ball_next
-                    ball_next += int(bid == ball_next)
-                    cur_b.append((u, v, bid))
-                    X, Pw, hgt, dist = lift_depth(u, v, D)
-                    wm = (bb[2] - bb[0]) * dist / FT
-                    if cc >= CFG['size_conf']:
-                        kscale.append((wm, 0.24)); scale_used['ball'] += 1
-                    pl = _pulse(BALL_BASE + bid, X, (0.12, 0.12, 0.12), 'sports ball', cc)
-                    pulses.append(pl); ball_dets += 1
-                    raw_now[BALL_BASE + bid] = (Pw, False)
-                balls_prev = cur_b
                 if n_core % 10 == 1:                                 # линии пространства для вида сверху: стыки пол/стена, линии пола
                     jn = masks['floor'] & cv2.dilate(masks['wall'].astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
                     jy, jx = np.nonzero(jn[::3, ::3])
@@ -719,29 +733,30 @@ try:
                         if Lf is not None and Lf[2] < 60:
                             floor_w.append(Lf[1] if Lf[1] is not None else world_of(np.array([Lf[0][0], Lf[0][2]])))
                 timing['lift'] += time.time() - a; a = time.time()
-                outp = [] if CFG['eyes_only'] else stab.process(pulses, t, bg=bg)
+                if CFG['eyes_only']:
+                    outp = []
+                else:
+                    _u_step = unified.step(FramePacket(
+                        timestamp=t, detections=dets_3d,
+                        surface_points_cam=_surf_arr, surface_labels=_surf_lbls if _surf_arr is not None else None,
+                        bg_flow=bg, camera_pose_world=_cam_pose_override, is_blur=False,
+                    ))
+                    outp = _u_step['confirmed_pulses']
                 if not CFG['eyes_only']:
                     _th0 = time.perf_counter()
                     _world_pulses = []
                     _ref_coords = {}
-                    for _sp in (outp if outp else pulses):
+                    for _sp in outp:                                 # строго только подтверждённые объекты WorldMap
                         _r_id = int(_sp.external_ref)
                         _c_w = np.asarray(_sp.coords, dtype=np.float32).copy()
-                        _y_jump = 0.0
-                        if _r_id in stature and len(stature[_r_id]) >= 5 and _sp.half_extents is not None:
-                            _h_p90 = float(np.percentile(stature[_r_id], 90))
-                            _h_cur = float(_sp.half_extents[1] * 2.0)
-                            if _h_cur > 1.05 * _h_p90 and _h_p90 > 1.2:
-                                _y_jump = min(1.2, _h_cur - _h_p90)
                         _he_y = float(_sp.half_extents[1]) if _sp.half_extents is not None else 0.35
-                        _c_w[1] = max(_he_y + _y_jump, float(_c_w[1]) if float(_c_w[1]) > 0.05 else _he_y)
+                        _c_w[1] = max(_he_y, float(_c_w[1]) if float(_c_w[1]) > 0.05 else _he_y)
                         _ref_coords[_r_id] = _c_w
-                        _is_ag = (_sp.name or '') in ('person', 'dog', 'cat', 'horse', 'bird', 'bear', 'zebra', 'giraffe', 'elephant', 'lion', 'tiger', 'deer', 'monkey', 'animal', 'car')
                         _world_pulses.append(SensoryPulse(
                             source_type_id=4, external_ref=_r_id, timestamp=float(t),
                             coords=_c_w, velocity=_sp.velocity, essence_vector=_sp.essence_vector,
                             confidence=float(_sp.confidence), frame_id='world', half_extents=_sp.half_extents,
-                            name=_sp.name, is_agent=_is_ag, predicted=int(getattr(_sp, 'predicted', 0)),
+                            name=_sp.name, is_agent=_sp.is_agent, predicted=int(getattr(_sp, 'predicted', 0)),
                         ))
 
                     if locals().get('req_detail') and locals().get('pboxes'):
@@ -810,7 +825,7 @@ try:
                         _hp = hemisphere.hippocampus
                         _sid = int(getattr(hemisphere, 'current_space_id', 1) or 1)
                         _reg = 'outdoor' if OUTDOOR else 'flat'
-                        _tick_ess = [np.asarray(pl.essence_vector, dtype=np.float32) for pl in pulses if getattr(pl, 'essence_vector', None) is not None]
+                        _tick_ess = [np.asarray(pl.essence_vector, dtype=np.float32) for pl in outp if getattr(pl, 'essence_vector', None) is not None]
                         _tick_ess = [v for v in _tick_ess if v.size > 0 and float(np.linalg.norm(v)) > 1e-6]
                         for _inst in hemisphere.core.instances.values():
                             if getattr(_inst, 'blueprint_id', None) is not None:
@@ -869,14 +884,19 @@ try:
                             if po['stature']: stature[r].append(po['stature'])
                             if po['posture_h']: posture_h[r].append(po['posture_h'])
                 for p in outp:
-                    traj[p.external_ref].append((t, float(p.coords[0]), float(p.coords[2]), int(p.predicted), float(p.velocity[0]), float(p.velocity[2]), p.name))
+                    oid_u = int(p.external_ref)
+                    traj[oid_u].append((t, float(p.coords[0]), float(p.coords[2]), int(p.predicted), float(p.velocity[0]), float(p.velocity[2]), p.name))
+                    if oid_u in unified.tracks:
+                        trk_ids[oid_u].update(unified.tracks[oid_u].track_hints)
+                        if p.essence_vector is not None:
+                            sigs[oid_u] = p.essence_vector
                 ks = known_scale(kscale[-300:], CFG['scale_n'])  # масштаб: калибровка в первые CFG['scale_s'] с, дальше заморожен
                 if ks is not None and abs(ks[0] - 1.0) > 0.05 and n_core % 25 == 0 and t - VSTART <= CFG['scale_s']:
                     k = float(np.clip(ks[0], 0.7, 1.4))
                     if 1 / 3 <= scale * k <= 3:
                         scale *= k; H_CAM *= k
                         if not CFG['eyes_only']:
-                            stab._rescale(k)
+                            unified.rescale(k)
                         for kk_, lst in traj.items():
                             traj[kk_] = [(x[0], x[1] * k, x[2] * k, x[3], x[4] * k, x[5] * k, x[6]) for x in lst]
                         for kk_, lst in raw_by_ref.items():
@@ -911,8 +931,10 @@ try:
                     queue.drop_stale(t)
                 if n_core % 50 == 0:
                     s = stab.summary()
-                    log(f't={t - VSTART:6.1f}s ядро {n_core} | объектов {len(stab.tracks)} | возвратов {s["reentries"]} | отброшено {s["rejected_jumps"]} | '
-                        f'сбоев {s["skipped_glitches"]} | принято {s["accepted_surprises"]} | ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={H_CAM:.2f}')
+                    us = unified.summary()
+                    log(f't={t - VSTART:6.1f}s ядро {n_core} | подтверждено {us["confirmed_objects"]} (отсеяно кандидатов {us["stats"]["tentative_rejected"]}, '
+                        f'сбоев {us["stats"]["glitches_rejected"]}) | структура {us["structure"]["confirmed_occupied"]} вокс / {us["structure"]["free_area_m2"]} м² | '
+                        f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f}')
         ok, frame = cap.read()
         frame = frame if ok else None
 except Exception:
@@ -942,15 +964,22 @@ if E('HVWE_E3_STRATEGIST', '0') == '1' and not CFG['eyes_only']:
             log('CloudStrategistAPI подключён для батч-сна:', _strat.model)
     except Exception as _se:
         log('CloudStrategistAPI не подключён:', _se)
-if _space_voxels and hasattr(hemisphere, 'hippocampus'):
+if hasattr(hemisphere, 'hippocampus'):
     _vdb = hemisphere.hippocampus.db
     _vdb.execute('CREATE TABLE IF NOT EXISTS space_voxels (space_id INTEGER PRIMARY KEY, voxel_size REAL, has_sky INTEGER, voxels_blob BLOB)')
-    for _vsid, _vmap in _space_voxels.items():
-        _pts = [[ix, iy, iz, cid] for (ix, iy, iz, cid), cnt in _vmap.items() if cnt >= 2]
-        if _pts:
-            _arr = np.asarray(_pts, dtype=np.int16)
-            _vdb.execute('INSERT OR REPLACE INTO space_voxels VALUES (?,?,?,?)', (int(_vsid), float(_VOX_SZ), int(_space_sky.get(_vsid, False)), _arr.tobytes()))
-    _vdb.commit()
+    _vsid = int(getattr(hemisphere, 'current_space_id', 1) or 1)
+    _pts = []
+    for _vk in unified.structure._confirmed_keys():
+        _cid = _VOX_CLS.get(unified.structure.voxel_surface(_vk), 1)
+        _pts.append([int(_vk[0]), int(_vk[1]), int(_vk[2]), int(_cid)])
+    if _pts:
+        _arr = np.asarray(_pts, dtype=np.int16)
+        _vdb.execute('INSERT OR REPLACE INTO space_voxels VALUES (?,?,?,?)', (_vsid, float(_VOX_SZ), int(_space_sky.get(_vsid, False)), _arr.tobytes()))
+        _vdb.commit()
+UNIFIED_SG = unified.export_scene_graph(space_id=int(getattr(hemisphere, 'current_space_id', 1) or 1))
+if not CFG['eyes_only']:
+    unified.sync_to_workspace(hemisphere, space_id=UNIFIED_SG['space_id'])
+json.dump(UNIFIED_SG, open(os.path.join(OUT, 'unified_scene_graph.json'), 'w'), ensure_ascii=False, indent=1, default=str)
 HEMI_SLEEP = hemisphere.sleep_consolidate(strategist=_strat) if not CFG['eyes_only'] else {}
 HEMI_SUMMARY = {
     'db_path': DB_WORLD,
@@ -1108,23 +1137,38 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
          is_nature=IS_NATURE,
          run_ball=RUN_BALL,
          vocab=VOCAB,
+         unified_eyes=unified.summary(),
+         structure=unified.structure.summary(),
          hemisphere=HEMI_SUMMARY,
          core={k_: S[k_] for k_ in ('rejected_jumps', 'skipped_glitches', 'accepted_surprises', 'id_splits', 'camera_corrections', 'reentries',
                                     'exits', 'escalations', 'constrained_updates', 'pushed_apart', 'unconfirmed_dropped', 'core_ms_mean',
                                     'core_ms_max', 'tier_object_frames', 'ghost_dropped', 'blinks') if k_ in S})
 print('\nМетрики:', json.dumps(M, ensure_ascii=False, indent=1, default=str))
 json.dump(dict(metrics=M, players=rows, ball=[x[:3] for x in traj[ball]] if ball is not None else [],
+               confirmed_objects=UNIFIED_SG['confirmed_objects'],
+               structural_objects=UNIFIED_SG['structural_objects'],
                jumps=stab.jump_log[:100], escalations=stab.escalations[:50], reentry_errors=stab.reentry_errors[:100]),
           open(os.path.join(OUT, 'eyes3_report.json'), 'w'), ensure_ascii=False, indent=1, default=str)
-# вид сверху: пол (оболочка), линии пола, стыки пол/стена, траектории по командам, отброшенные прыжки — красным
-pts = [(x[1], x[2]) for r in persons for x in traj[r] if x[3] == 0] + [tuple(q) for q in floor_w]
-if not pts:
-    pts = [(x[1], x[2]) for v in raw_trk.values() for x in v]
+# вид сверху: структурные стены + свободное пространство + траектория камеры + подтверждённые объекты
+_wall_vox = unified.structure.confirmed_voxels(surface='wall')
+_free_xz = unified.structure.traversable_footprint()
+_cam_xz = [(p[1], p[3]) for p in unified.camera_trajectory]
+pts = ([(x[1], x[2]) for r in traj for x in traj[r] if x[3] == 0]
+       + [(float(v[0]), float(v[2])) for v in _wall_vox]
+       + [(float(v[0]), float(v[1])) for v in _free_xz]
+       + _cam_xz
+       + [tuple(q) for q in floor_w])
 if pts:
     Pp = np.array(pts); lo_, hi_ = np.percentile(Pp, 1, 0) - 2, np.percentile(Pp, 99, 0) + 2
     S_ = 900 / max(1e-3, float(max(hi_ - lo_)))
     img = np.full((int((hi_[1] - lo_[1]) * S_) + 40, int((hi_[0] - lo_[0]) * S_) + 40, 3), 30, np.uint8)
     pix = lambda x, z: (int((x - lo_[0]) * S_) + 20, img.shape[0] - (int((z - lo_[1]) * S_) + 20))
+    for q in _free_xz:
+        cv2.circle(img, pix(float(q[0]), float(q[1])), max(1, int(0.45 * _VOX_SZ * S_)), (55, 85, 55), -1)
+    for v in _wall_vox:
+        cv2.circle(img, pix(float(v[0]), float(v[2])), max(2, int(0.5 * _VOX_SZ * S_)), (190, 190, 190), -1)
+    for a_, b_ in zip(_cam_xz[:-1], _cam_xz[1:]):
+        cv2.line(img, pix(*a_), pix(*b_), (80, 220, 255), 2)
     if len(floor_w) >= 3:
         hull = cv2.convexHull(np.array([pix(*q) for q in floor_w], np.int32))
         cv2.polylines(img, [hull], True, (70, 110, 70), 2)
@@ -1135,25 +1179,12 @@ if pts:
     for zx, zz, zr in stab.exit_zones:
         cv2.circle(img, pix(zx, zz), max(3, int(zr * S_)), (0, 200, 0), 2)
     TEAMC = {0: (80, 80, 255), 1: (255, 170, 60)}
-    if persons:
-        for r in persons:
-            col = TEAMC.get(team.get(r), (200, 200, 200))
-            tr = traj[r]
-            for a_, b_ in zip(tr[:-1], tr[1:]):
-                if b_[0] - a_[0] < 0.6:
-                    cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), col if b_[3] == 0 else (90, 90, 90), 1)
-            cv2.putText(img, str(r), pix(tr[-1][1], tr[-1][2]), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1)
-    else:
-        for r, v in raw_trk.items():
-            for a_, b_ in zip(v[:-1], v[1:]):
-                if b_[0] - a_[0] < 0.6:
-                    cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), (200, 200, 200), 1)
-    for jl in stab.jump_log:
-        if jl.get('to') is not None and jl['label'] == 'person':
-            cv2.drawMarker(img, pix(*jl['to']), (0, 0, 255), cv2.MARKER_TILTED_CROSS, 8, 1)
-    if ball is not None:
-        for a_, b_ in zip(traj[ball][:-1], traj[ball][1:]):
+    for r in sorted(traj):
+        tr = traj[r]
+        col = TEAMC.get(team.get(r), (240, 190, 80))
+        for a_, b_ in zip(tr[:-1], tr[1:]):
             if b_[0] - a_[0] < 0.6:
-                cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), (255, 255, 255), 1)
+                cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), col if b_[3] == 0 else (90, 90, 90), 1)
+        cv2.putText(img, f'{tr[-1][6]}#{r}', pix(tr[-1][1], tr[-1][2]), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1)
     cv2.imwrite(os.path.join(OUT, 'eyes3_topview.png'), img)
 log('готово:', OUT)
