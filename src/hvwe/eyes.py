@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import ast
+import math
 import os
 import runpy
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Iterable, List, Optional, Tuple, Union
+
+import numpy as np
 
 from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+
+DEFAULT_DEPTH_ID: str = "apple/DepthPro-hf"
+DEFAULT_ZMAX_M: float = 60.0
 
 UNIVERSAL_VOCAB: Tuple[str, ...] = (
     "person",
@@ -54,10 +60,128 @@ def build_universal_vocab(
     return list(dict.fromkeys(base + extra))
 
 
+def resolve_depth_model_id(
+    env_depth_id: Optional[str] = None,
+    outdoor: Optional[bool] = None,
+) -> str:
+    """Resolve the single universal metric depth model ID (ignoring outdoor/indoor flags).
+
+    Explicit `env_depth_id` (HVWE_DEPTH_ID) overrides `DEFAULT_DEPTH_ID`.
+    """
+    _ = outdoor  # intentionally ignored: one universal zero-shot metric depth model
+    if env_depth_id is not None and str(env_depth_id).strip():
+        return str(env_depth_id).strip()
+    return DEFAULT_DEPTH_ID
+
+
+def clamp_focal_length_px(
+    focal_px: Optional[float],
+    width: int,
+    height: int,
+    min_fov_deg: float = 28.0,
+    max_fov_deg: float = 100.0,
+) -> Optional[float]:
+    """Validate and clamp a predicted focal length (in pixels) to sensible FOV bounds."""
+    if focal_px is None:
+        return None
+    try:
+        f_val = float(focal_px)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f_val) or f_val <= 0.0:
+        return None
+    dim = float(max(int(width), int(height)))
+    if dim <= 0.0:
+        return None
+    f_min = dim / (2.0 * math.tan(math.radians(max_fov_deg) * 0.5))
+    f_max = dim / (2.0 * math.tan(math.radians(min_fov_deg) * 0.5))
+    return float(np.clip(f_val, f_min, f_max))
+
+
+def _to_numpy_f32(val: Any) -> np.ndarray:
+    """Convert a tensor/array-like depth map to a finite 2D float32 numpy array."""
+    if hasattr(val, "detach"):
+        val = val.detach()
+    if hasattr(val, "float"):
+        val = val.float()
+    if hasattr(val, "cpu"):
+        val = val.cpu()
+    if hasattr(val, "numpy"):
+        arr = val.numpy()
+    else:
+        arr = np.asarray(val)
+    arr = np.asarray(arr, dtype=np.float32)
+    while arr.ndim > 2 and arr.shape[0] == 1:
+        arr = arr[0]
+    while arr.ndim > 2 and arr.shape[-1] == 1:
+        arr = arr[..., 0]
+    return arr
+
+
+def _to_optional_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if hasattr(val, "detach"):
+        val = val.detach()
+    if hasattr(val, "item"):
+        try:
+            val = val.item()
+        except Exception:
+            pass
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f > 0.0) else None
+
+
+def extract_depth_and_focal(
+    processor: Any,
+    model_output: Any,
+    target_hw: Tuple[int, int],
+    resize_fn: Optional[Callable[[np.ndarray, Tuple[int, int]], np.ndarray]] = None,
+) -> Tuple[np.ndarray, Optional[float]]:
+    """Extract sanitized metric depth (H, W) float32 in meters and optional focal_length (px).
+
+    Uses `processor.post_process_depth_estimation(model_output, target_sizes=[(H, W)])`
+    when available (required for `apple/DepthPro-hf`), with a clean fallback to
+    `model_output.predicted_depth[0]` + resize for custom models lacking post-processing.
+    """
+    H, W = int(target_hw[0]), int(target_hw[1])
+    focal: Optional[float] = None
+
+    if processor is not None and hasattr(processor, "post_process_depth_estimation"):
+        post = processor.post_process_depth_estimation(model_output, target_sizes=[(H, W)])
+        item = post[0] if isinstance(post, (list, tuple)) else post
+        raw_depth = item["predicted_depth"]
+        focal = _to_optional_float(item.get("focal_length") if isinstance(item, dict) else getattr(item, "focal_length", None))
+    else:
+        pred = model_output["predicted_depth"] if isinstance(model_output, dict) else model_output.predicted_depth
+        raw_depth = pred[0] if getattr(pred, "ndim", 3) >= 3 or isinstance(pred, (list, tuple)) else pred
+
+    arr = _to_numpy_f32(raw_depth)
+    if arr.shape != (H, W):
+        if resize_fn is not None:
+            arr = np.asarray(resize_fn(arr, (W, H)), dtype=np.float32)
+        else:
+            ys = np.clip(np.round(np.linspace(0, max(0, arr.shape[0] - 1), H)).astype(int), 0, max(0, arr.shape[0] - 1))
+            xs = np.clip(np.round(np.linspace(0, max(0, arr.shape[1] - 1), W)).astype(int), 0, max(0, arr.shape[1] - 1))
+            arr = arr[np.ix_(ys, xs)].astype(np.float32, copy=False)
+
+    # Guarantee finite, non-negative metric depth (invalid/<=0 pixels marked 0.0)
+    arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0).astype(np.float32, copy=False)
+    return arr, focal
+
+
 __all__ = [
+    "DEFAULT_DEPTH_ID",
+    "DEFAULT_ZMAX_M",
     "UNIVERSAL_VOCAB",
     "parse_class_list",
     "build_universal_vocab",
+    "resolve_depth_model_id",
+    "clamp_focal_length_px",
+    "extract_depth_and_focal",
     "UnifiedEyes",
     "UnifiedEyesConfig",
     "FramePacket",

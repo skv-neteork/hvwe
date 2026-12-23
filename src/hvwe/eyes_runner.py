@@ -79,7 +79,13 @@ from hvwe.contracts import SensoryPulse, EyeRequestQueue, PolarUncertainty
 from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, floor_point, height_from_depth, pitch_roll, rc2w_from_up, rot_zoom_from_homography,
                               to_pixel, up_from_pitch_roll, up_from_vps, vanishing_points, vertical_plane_point)
 from hvwe.ego_motion import SceneStabilizer
-from hvwe.eyes import build_universal_vocab
+from hvwe.eyes import (
+    DEFAULT_ZMAX_M,
+    build_universal_vocab,
+    clamp_focal_length_px,
+    extract_depth_and_focal,
+    resolve_depth_model_id,
+)
 from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
 from hvwe.sdk import RightHemisphere
 from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
@@ -151,20 +157,32 @@ _wall_share = float(np.mean([m['wall'].mean() for m in _probe_masks]))
 _ceil_share = float(np.mean([m['ceiling'].mean() for m in _probe_masks]))
 print(f"[СРЕДА 4 кадра] sky={_sky_share:.3f} nature={_nat_share:.3f} street={_str_share:.3f} indoor={_ind_share:.3f} wall={_wall_share:.3f} ceil={_ceil_share:.3f}")
 
-OUTDOOR = bool(_sky_share > 0.025 or _str_share > 0.05 or (_nat_share > _ind_share and _ceil_share < 0.02)) if od == 'auto' else (od == '1')     # пространство первым: небо/дорога -> Outdoor depth checkpoint
-DEPTH_ID = E('HVWE_DEPTH_ID', 'depth-anything/Depth-Anything-V2-Metric-' + ('Outdoor' if OUTDOOR else 'Indoor') + '-Base-hf')
+OUTDOOR = bool(_sky_share > 0.025 or _str_share > 0.05 or (_nat_share > _ind_share and _ceil_share < 0.02)) if od == 'auto' else (od == '1')
+DEPTH_ID = resolve_depth_model_id(E('HVWE_DEPTH_ID', ''), outdoor=OUTDOOR)
+_d_dtype = torch.float16 if DEV == 'cuda' else torch.float32
 dproc = AutoImageProcessor.from_pretrained(DEPTH_ID)
-dnet = AutoModelForDepthEstimation.from_pretrained(DEPTH_ID, torch_dtype=torch.float16 if DEV == 'cuda' else torch.float32).to(DEV).eval()
-ZMAX = 80.0 if OUTDOOR else 20.0
+try:
+    dnet = AutoModelForDepthEstimation.from_pretrained(DEPTH_ID, dtype=_d_dtype).to(DEV).eval()
+except TypeError:
+    dnet = AutoModelForDepthEstimation.from_pretrained(DEPTH_ID, torch_dtype=_d_dtype).to(DEV).eval()
+_d_param_dtype = next(dnet.parameters()).dtype
+ZMAX = float(E('HVWE_ZMAX', str(DEFAULT_ZMAX_M)))
 
 
-def depth(rgb):
+def depth(rgb, return_focal=False):
     with torch.no_grad():
         x = dproc(images=rgb, return_tensors='pt').to(DEV)
-        if DEV == 'cuda':
-            x = {k: v.half() for k, v in x.items()}
-        d = dnet(**x).predicted_depth[0].float().cpu().numpy()
-    return cv2.resize(d, (W, H), interpolation=cv2.INTER_LINEAR)
+        x = {k: (v.to(dtype=_d_param_dtype) if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in x.items()}
+        out = dnet(**x)
+        if hasattr(out, 'predicted_depth') and torch.is_tensor(out.predicted_depth):
+            out.predicted_depth = out.predicted_depth.float()
+        if hasattr(out, 'field_of_view') and torch.is_tensor(out.field_of_view):
+            out.field_of_view = out.field_of_view.float()
+        d_arr, f_est = extract_depth_and_focal(
+            dproc, out, (H, W),
+            resize_fn=lambda a, wh: cv2.resize(a, wh, interpolation=cv2.INTER_LINEAR),
+        )
+    return (d_arr, f_est) if return_focal else d_arr
 
 
 import ultralytics
@@ -259,7 +277,7 @@ CX, CY = W / 2.0, H / 2.0
 GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': []}
 g0 = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY)
 g0_eq = _CLAHE.apply(g0)
-D0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB))
+D0, F_DEPTH0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB), return_focal=True)
 segs0 = floor_segments(g0, m0['floor'])
 MAX_ROLL = float(E('HVWE_MAX_ROLL', '12.0'))
 vps0 = vanishing_points(segs0) if len(segs0) >= 8 else []
@@ -312,7 +330,7 @@ UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
 GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
 if f_vp:
     F_PX, GEO['f_src'] = f_vp, 'vanishing points'
-    if not (0.55 * max(W, H) <= F_PX <= 1.85 * max(W, H)): F_PX, f_src = max(W, H) / (2.0 * math.tan(math.radians(CFG['fov']) / 2.0)), 'fov clamped'
+    if not (0.55 * max(W, H) <= F_PX <= 1.85 * max(W, H)): F_PX, GEO['f_src'] = max(W, H) / (2.0 * math.tan(math.radians(CFG['fov']) / 2.0)), 'fov clamped'
 cal = calibrate_from_people(feet_s, head_s, CX, CY, W, H, f_fixed=F_PX if f_vp else None, f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'])
 GEO['people_samples'] = len(feet_s)
 if cal is not None:
@@ -320,6 +338,14 @@ if cal is not None:
     if not f_vp and abs(cal[1] - F_PX) > 1e-6:
         F_PX, GEO['f_src'] = cal[1], 'people (vertical convergence)'
     UP0, GEO['up_src'] = up_from_pitch_roll(cal[0]), f'people self-calibration ({len(feet_s)} samples)'
+if GEO['f_src'] == 'fov default' and F_DEPTH0 is not None:
+    _f_dp = clamp_focal_length_px(F_DEPTH0, W, H)
+    if _f_dp is not None:
+        F_PX, GEO['f_src'] = _f_dp, 'depth_pro'
+        GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
+        KK = (F_PX, W / 2.0, H / 2.0)
+if cal is not None:
+    pass
 elif UP0 is not None:
     GEO['up_src'] = f'horizon from {len(segs0)} floor lines'
 else:
@@ -927,7 +953,7 @@ try:
                     us = unified.summary()
                     log(f't={t - VSTART:6.1f}s ядро {n_core} | подтверждено {us["confirmed_objects"]} (отсеяно кандидатов {us["stats"]["tentative_rejected"]}, '
                         f'сбоев {us["stats"]["glitches_rejected"]}) | структура {us["structure"]["confirmed_occupied"]} вокс / {us["structure"]["free_area_m2"]} м² | '
-                        f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f} ds={unified.depth_scale_factor:.2f}')
+                        f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f}')
         ok, frame = cap.read()
         frame = frame if ok else None
 except Exception:
@@ -1123,8 +1149,8 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
                        people_samples=GEO.get('people_samples'), cam_h_m=round(float(H_CAM if FIXED else (floor['cam_h'] if floor else 0)), 2), h_src=GEO['h_src'],
                        fallback=GEO['fallback'] or None, cam_bad_frames=cam.bad if cam else None, cam_rekeys=cam.rekeys if cam else None,
                        cam_orb_resets=cam.orb_ok if cam else None),
-         scale=scale_src, scale_objects=dict(scale_used), depth_scale_factor=round(float(unified.depth_scale_factor), 4),
-         depth_scale_history=[list(x) for x in unified.depth_scale_history], stature_median_2s=med(stats_), pose_rejected=pose_rejected,
+         scale=scale_src, scale_objects=dict(scale_used), depth_model=DEPTH_ID,
+         stature_median_2s=med(stats_), pose_rejected=pose_rejected,
          world=world_arm, eyes=eyes_arm, doors=len(stab.exit_zones), look_for_hits=look_hits,
          requests_issued=dict(queue.issued), ball_detections=ball_dets, ball_points=len(traj[ball]) if ball is not None else 0, passes=passes,
          timing_s={k_: round(v, 1) for k_, v in timing.items()},

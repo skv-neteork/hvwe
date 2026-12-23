@@ -24,8 +24,6 @@ import numpy as np
 
 from .anomaly_gate import aabb_iou_3d, is_same_3d_object
 from .canonical_priors import (
-    characteristic_size_m,
-    lookup_class_prior,
     metric_plausibility,
     normalize_class_label,
 )
@@ -72,12 +70,6 @@ class UnifiedEyesConfig:
     min_struct_hits: int = 2
     reliable_frustum_range_m: float = 12.0
     moving_out_of_view_horizon_s: float = 20.0
-    enable_depth_scale_calib: bool = True
-    depth_scale_bounds: Tuple[float, float] = (0.30, 1.50)
-    depth_scale_min_samples: int = 3
-    depth_scale_min_conf: float = 0.40
-    depth_scale_deadband: Tuple[float, float] = (0.65, 1.60)
-    depth_scale_ema: float = 0.25
 
 
 @dataclass
@@ -293,10 +285,6 @@ class UnifiedEyes:
         self._last_pose_jump_rejected: bool = False
         self._cam_jitter_m: float = 0.0
         self._prev_cam_vel: np.ndarray = np.zeros(2, dtype=np.float64)
-        self.depth_scale_factor: float = 1.0
-        self._depth_scale_samples: Deque[float] = deque(maxlen=40)
-        self._scale_initialized: bool = False
-        self.depth_scale_history: List[Tuple[float, float]] = []
 
         self.stats: Dict[str, int] = {
             "frames": 0,
@@ -357,18 +345,6 @@ class UnifiedEyes:
         self.cam_T3 = None
         self.stabilizer.pose_input = None
         if packet.bg_flow is not None:
-            bg_in = packet.bg_flow
-            s = float(self.depth_scale_factor)
-            if abs(s - 1.0) > 1e-4 and isinstance(bg_in, tuple) and len(bg_in) >= 3:
-                try:
-                    bg_in = (
-                        np.asarray(bg_in[0], dtype=np.float64) * s,
-                        np.asarray(bg_in[1], dtype=np.float64) * s,
-                        np.asarray(bg_in[2], dtype=np.float64) * s,
-                        *bg_in[3:],
-                    )
-                except Exception:
-                    bg_in = packet.bg_flow
             # Let VectorMap + SceneStabilizer estimate drift-free camera pose from background flow
             # (with confirmed static tracks as additional anchors when present).
             anchor_pulses = []
@@ -390,7 +366,7 @@ class UnifiedEyes:
                         name=tr.label,
                     )
                 )
-            self.stabilizer.process(anchor_pulses, packet.timestamp, bg=bg_in)
+            self.stabilizer.process(anchor_pulses, packet.timestamp, bg=packet.bg_flow)
             prop_R = self.stabilizer.R.copy()
             prop_T = self.stabilizer.T.copy()
 
@@ -470,112 +446,6 @@ class UnifiedEyes:
             return False
         return True
 
-    # ------------------------------------------------------------------ online depth-scale calibration
-    def _update_depth_scale(self, packet: FramePacket, t: float) -> float:
-        """Universal online depth-scale estimator from canonical object-size priors (pre-plausibility).
-
-        Runs before size-based rejection to avoid circularity when monocular depth is systematically
-        inflated (e.g. dark outdoor scenes). Uses a calibration deadband around 1.0 so well-calibrated
-        sensors stay ~1.0 without chasing natural intra-class size variance.
-        """
-        if not self.cfg.enable_depth_scale_calib:
-            return float(self.depth_scale_factor)
-
-        s_lo, s_hi = float(self.cfg.depth_scale_bounds[0]), float(self.cfg.depth_scale_bounds[1])
-        db_lo, db_hi = float(self.cfg.depth_scale_deadband[0]), float(self.cfg.depth_scale_deadband[1])
-        alpha = float(np.clip(self.cfg.depth_scale_ema, 0.05, 1.0))
-
-        # 1) Primary cue: raw macro-scale canonical object-size ratios (camera-height-agnostic)
-        for det in packet.detections or ():
-            conf = float(det.confidence)
-            if not math.isfinite(conf) or conf < self.cfg.depth_scale_min_conf:
-                continue
-            c_cam = np.asarray(det.center_cam, dtype=np.float64).reshape(-1)
-            he = np.asarray(det.half_extents, dtype=np.float64).reshape(-1)
-            if c_cam.size < 3 or he.size < 3 or not (np.all(np.isfinite(c_cam[:3])) and np.all(np.isfinite(he[:3]))):
-                continue
-            z_raw = float(c_cam[2])
-            if z_raw <= 0.30 or z_raw > self.cfg.max_depth_m * 1.5:
-                continue
-            dims = 2.0 * np.abs(he[:3])
-            min_edge = float(np.min(dims))
-            max_edge = float(np.max(dims))
-            if min_edge < 0.03 or max_edge > 60.0 or (max_edge / max(min_edge, 1e-6)) > 15.0:
-                continue
-            prior = lookup_class_prior(det.label)
-            if prior is None or prior.get("size_m") is None:
-                continue
-            prior_size = float(prior["size_m"])
-            # Macro-scale canonical objects (>= 0.40 m) give high-SNR metric scale; skip tiny glare-prone items
-            if prior_size < 0.40:
-                continue
-            raw_size = characteristic_size_m(dims)
-            if raw_size <= 1e-6:
-                continue
-            ratio = prior_size / raw_size
-            # Exclude extreme per-object misclassifications far outside plausible depth-scale drift
-            if math.isfinite(ratio) and 0.22 <= ratio <= 2.20:
-                self._depth_scale_samples.append(float(ratio))
-
-        target: Optional[float] = None
-        ema_w = alpha
-        if len(self._depth_scale_samples) >= int(self.cfg.depth_scale_min_samples):
-            arr = np.asarray(self._depth_scale_samples, dtype=np.float64)
-            med = float(np.median(arr))
-            inliers = arr[(arr >= med / 2.5) & (arr <= med * 2.5)]
-            if inliers.size > 0:
-                med = float(np.median(inliers))
-            if db_lo <= med <= db_hi:
-                target = 1.0
-            else:
-                target = float(np.clip(med, s_lo, s_hi))
-        elif (
-            packet.camera_pose_world is None
-            and packet.surface_points_cam is not None
-            and packet.surface_labels is not None
-            and len(packet.surface_points_cam) > 0
-        ):
-            # Weak fallback when no object-size samples exist yet on an unposed ego-camera:
-            # only cap extreme floor-height blowup strictly above configured cam_height_bounds[1]
-            # (never assumes a fixed handheld height like 1.5 m).
-            pts = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3)
-            floor_idx = [
-                i for i, lbl in enumerate(packet.surface_labels)
-                if lbl and str(lbl).strip().lower() in ("floor", "ground", "road", "sidewalk")
-            ]
-            if len(floor_idx) >= 10:
-                fpts = pts[floor_idx]
-                ok = np.all(np.isfinite(fpts), axis=1) & (fpts[:, 2] >= 0.5) & (fpts[:, 2] <= 15.0)
-                if int(np.sum(ok)) >= 10:
-                    h_raw = float(np.median(-fpts[ok, 1]))
-                    h_max = float(self.cfg.cam_height_bounds[1])
-                    if h_raw > h_max:
-                        target = float(np.clip(h_max / h_raw, s_lo, 1.0))
-                        ema_w = 0.5 * alpha
-
-        if target is not None:
-            if not self._scale_initialized and len(self._depth_scale_samples) >= int(self.cfg.depth_scale_min_samples):
-                # Initial calibration lock-in: snap to robust median and rescale any early pre-calibration
-                # structural voxels so ghost walls from warmup frames do not persist at uncalibrated depth.
-                prev_s = float(self.depth_scale_factor)
-                self.depth_scale_factor = float(np.clip(target, s_lo, s_hi))
-                self._scale_initialized = True
-                if self.structure.frames > 0 and prev_s > 1e-6 and abs(self.depth_scale_factor / prev_s - 1.0) > 0.05:
-                    self.structure.rescale(self.depth_scale_factor / prev_s)
-            else:
-                self.depth_scale_factor = float(
-                    np.clip((1.0 - ema_w) * self.depth_scale_factor + ema_w * target, s_lo, s_hi)
-                )
-
-        cur_s = round(float(self.depth_scale_factor), 4)
-        if (
-            not self.depth_scale_history
-            or abs(cur_s - self.depth_scale_history[-1][1]) >= 0.005
-            or (self.stats["frames"] % 10 == 0)
-        ):
-            self.depth_scale_history.append((round(float(t), 3), cur_s))
-        return float(self.depth_scale_factor)
-
     @property
     def camera_pos_world(self) -> np.ndarray:
         if self.cam_T3 is not None:
@@ -585,7 +455,6 @@ class UnifiedEyes:
     # ------------------------------------------------------------------ detection pre-filter
     def _prepare_detections(self, detections: Sequence[Detection3D]) -> List[Dict[str, Any]]:
         valid: List[Dict[str, Any]] = []
-        s = float(self.depth_scale_factor)
         for det in detections or ():
             self.stats["raw_detections"] += 1
             conf = float(det.confidence)
@@ -597,27 +466,27 @@ class UnifiedEyes:
             if c_cam.size < 3 or he.size < 3 or not (np.all(np.isfinite(c_cam[:3])) and np.all(np.isfinite(he[:3]))):
                 self.stats["rejected_implausible"] += 1
                 continue
-            c_cam_s = c_cam[:3] * s
-            he_s = np.abs(he[:3]) * s
-            z = float(c_cam_s[2])
+            c_cam_v = c_cam[:3]
+            he_v = np.abs(he[:3])
+            z = float(c_cam_v[2])
             if z <= 0.20 or z > self.cfg.max_depth_m:
                 self.stats["rejected_depth"] += 1
                 continue
 
             norm_label = normalize_class_label(det.label)
-            size_xyz = 2.0 * he_s
+            size_xyz = 2.0 * he_v
             plaus = metric_plausibility(norm_label, size_xyz)
             if not plaus["plausible"] or float(plaus["score"]) < self.cfg.plausibility_min:
                 self.stats["rejected_implausible"] += 1
                 continue
 
-            pos_w = self.cam_to_world(c_cam_s)
+            pos_w = self.cam_to_world(c_cam_v)
             raw_sig = float(det.uncertainty_m) if math.isfinite(float(det.uncertainty_m)) else 0.25
-            sigma = max(0.08, raw_sig * s)
+            sigma = max(0.08, raw_sig)
             valid.append({
                 "label": norm_label,
                 "pos_w": pos_w,
-                "half_extents": he_s.astype(np.float64),
+                "half_extents": he_v.astype(np.float64),
                 "size_xyz": size_xyz,
                 "confidence": float(np.clip(conf, 0.0, 1.0)),
                 "plausibility": float(plaus["score"]),
@@ -765,7 +634,14 @@ class UnifiedEyes:
             return
 
         # Tentative tracks must also be spatially coherent to accumulate confirmation evidence
-        if not tr.confirmed and dist > max(self.cfg.assoc_dist_m, 3.0 * math.hypot(tr.kf.pos_sigma, det["sigma"])):
+        # (universally object-size-aware: large rigid hulls shift visible-surface centroids with viewpoint).
+        obj_rad = max(float(np.max(tr.half_extents)), float(np.max(det["half_extents"])))
+        tent_gate = max(
+            self.cfg.assoc_dist_m,
+            0.75 * obj_rad + 0.35,
+            3.0 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
+        )
+        if not tr.confirmed and dist > tent_gate:
             return
 
         tr.pending_anomalies.clear()
@@ -821,14 +697,15 @@ class UnifiedEyes:
                 tr.kf.x[3:] *= 0.35
 
         # Bayesian confirmation log-odds update (evidence weighted by quality * spatial coherence)
-        spatial_coh = math.exp(-0.5 * (innov_norm / max(0.35, eff_sigma)) ** 2)
+        coh_scale = max(0.35, eff_sigma, 0.35 * obj_rad)
+        spatial_coh = math.exp(-0.5 * (innov_norm / coh_scale) ** 2)
         p_ev = float(np.clip(0.50 + 0.42 * det["quality"] * spatial_coh, 0.52, 0.94))
         tr.confirm_lo = float(np.clip(tr.confirm_lo + _logit(p_ev), -6.0, 10.0))
 
         # Promotion check: tentative -> confirmed (re-verify track-level metric plausibility)
         if not tr.confirmed and tr.hits >= self.cfg.confirm_frames and tr.confirm_prob >= self.cfg.confirm_prob:
             med_res = float(np.median(tr.residuals)) if tr.residuals else 0.0
-            res_cap = max(0.85, 2.5 * max(eff_sigma, 0.25))
+            res_cap = max(0.85, 2.5 * max(eff_sigma, 0.25), 0.65 * float(np.max(tr.half_extents)))
             tr_plaus = metric_plausibility(tr.label, 2.0 * tr.half_extents)
             if med_res <= res_cap and tr_plaus["plausible"] and float(tr_plaus["score"]) >= self.cfg.plausibility_min:
                 tr.confirmed = True
@@ -1039,20 +916,17 @@ class UnifiedEyes:
                 "hemisphere": hemi_out,
             }
 
-        # 2. Online universal depth-scale calibration (before pose, structure & plausibility filtering)
-        self._update_depth_scale(packet, t)
-
-        # 3. Update camera pose (3D map / ego-motion)
+        # 2. Update camera pose (3D map / ego-motion)
         self._update_camera_pose(packet, dt)
         cam_p = self.camera_pos_world
         self.camera_trajectory.append(
             (round(t, 3), round(float(cam_p[0]), 3), round(float(cam_p[1]), 3), round(float(cam_p[2]), 3), round(_yaw_from_r2(self.cam_R), 4))
         )
 
-        # 4. Integrate structural 3D environment geometry (skip on rejected VO pose jumps!)
+        # 3. Integrate structural 3D environment geometry (skip on rejected VO pose jumps!)
         struct_upd = {"occupied_updates": 0, "free_updates": 0}
         if not self._last_pose_jump_rejected and packet.surface_points_cam is not None and len(packet.surface_points_cam) > 0:
-            pts_cam = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3) * float(self.depth_scale_factor)
+            pts_cam = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3)
             finite = np.all(np.isfinite(pts_cam), axis=1)
             depth_ok = finite & (pts_cam[:, 2] >= 0.25) & (pts_cam[:, 2] <= self.cfg.max_depth_m)
             if np.any(depth_ok):
@@ -1062,10 +936,10 @@ class UnifiedEyes:
                     s_lbls = [packet.surface_labels[i] for i, ok in enumerate(depth_ok) if ok]
                 struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
 
-        # 5. Pre-filter detections (confidence + scaled metric plausibility + intra-frame 3D dedup)
+        # 4. Pre-filter detections (confidence + metric plausibility + intra-frame 3D dedup)
         dets = self._prepare_detections(packet.detections)
 
-        # 6. Geometry-first association, Bayesian confirmation gate & cross-track 3D dedup
+        # 5. Geometry-first association, Bayesian confirmation gate & cross-track 3D dedup
         matched, unmatched = self._associate(dets, t, dt)
         for oid, di in matched.items():
             self._update_track(self.tracks[oid], dets[di], t)
@@ -1074,7 +948,7 @@ class UnifiedEyes:
         self._handle_unmatched_tracks(set(matched.keys()), t)
         self._deduplicate_tracks()
 
-        # 7. Emit ONLY confirmed 3D world objects to RightHemisphere
+        # 6. Emit ONLY confirmed 3D world objects to RightHemisphere
         world_pulses = self._build_confirmed_pulses(t)
         hemi_out = self._step_hemisphere(world_pulses, dt)
         self._t_prev = t
@@ -1086,7 +960,6 @@ class UnifiedEyes:
             "confirmed_count": len(world_pulses),
             "tentative_count": sum(1 for tr in self.tracks.values() if not tr.confirmed),
             "camera_pos_world": cam_p.tolist(),
-            "depth_scale_factor": round(float(self.depth_scale_factor), 4),
             "structure_update": struct_upd,
             "hemisphere": hemi_out,
         }
@@ -1197,8 +1070,6 @@ class UnifiedEyes:
             "structure": struct_summary,
             "camera_trajectory": [list(p) for p in self.camera_trajectory],
             "camera_centers_xyz": [[p[1], p[2], p[3]] for p in self.camera_trajectory],
-            "depth_scale_factor": round(float(self.depth_scale_factor), 4),
-            "depth_scale_history": [list(p) for p in self.depth_scale_history],
             "stats": dict(self.stats),
         }
 
@@ -1221,8 +1092,6 @@ class UnifiedEyes:
             "confirmed_by_label": dict(by_label),
             "tentative_active": sum(1 for tr in self.tracks.values() if not tr.confirmed),
             "structure": self.structure.summary(),
-            "depth_scale_factor": round(float(self.depth_scale_factor), 4),
-            "depth_scale_samples": int(len(self._depth_scale_samples)),
             "stats": dict(self.stats),
             "camera_frames": len(self.camera_trajectory),
         }

@@ -24,12 +24,17 @@ import hvwe
 from hvwe.camera_geom import classify_camera_motion, height_from_depth, rc2w_from_up, up_from_pitch_roll
 from hvwe.canonical_priors import metric_plausibility
 from hvwe.eyes import (
+    DEFAULT_DEPTH_ID,
+    DEFAULT_ZMAX_M,
     Detection3D,
     FramePacket,
     UNIVERSAL_VOCAB,
     UnifiedEyes,
     UnifiedEyesConfig,
     build_universal_vocab,
+    clamp_focal_length_px,
+    extract_depth_and_focal,
+    resolve_depth_model_id,
     run_video,
 )
 from hvwe.ground import is_object_on_floor
@@ -839,85 +844,126 @@ def test_confirmed_static_persistence_and_distinct_tracks_not_merged():
     assert remaining[0]["xyz"][0] > 0.0  # car_b remains
 
 
-def test_online_depth_scale_calibration_inflated_and_calibrated():
-    """Iter 3 Fix 2: online depth_scale_factor corrects ~2.5x inflated depth and stays ~1.0 on calibrated depth."""
-    # Part A: ~2.5x systematically inflated monocular depth (e.g. dark outdoor scene)
-    inflate = 2.5
-    cfg = UnifiedEyesConfig(
-        fps=5.0,
-        voxel_size_m=0.25,
-        confirm_frames=3,
-        confirm_prob=0.65,
-        min_det_conf=0.25,
-        max_depth_m=60.0,
-    )
-    eyes_dark = UnifiedEyes(config=cfg)
-    cam_h = 1.50
+def test_universal_depth_model_and_postprocess_helper():
+    """Iter 4: single universal apple/DepthPro-hf default + metric post-processing & fallback."""
+    # 1) Universal default depth model regardless of outdoor/indoor flag
+    assert DEFAULT_DEPTH_ID == "apple/DepthPro-hf"
+    assert DEFAULT_ZMAX_M == 60.0
+    assert resolve_depth_model_id(None, outdoor=False) == "apple/DepthPro-hf"
+    assert resolve_depth_model_id("", outdoor=True) == "apple/DepthPro-hf"
+    assert resolve_depth_model_id("custom/my-depth-model", outdoor=False) == "custom/my-depth-model"
+
+    # 2) DepthPro-style processor with post_process_depth_estimation + NaN/negative sanitization
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+        def detach(self):
+            return self
+        def float(self):
+            return self
+        def cpu(self):
+            return self
+        def numpy(self):
+            return self._arr
+        def item(self):
+            return float(self._arr.reshape(-1)[0])
+
+    class _DepthProProc:
+        def __init__(self):
+            self.calls = []
+        def post_process_depth_estimation(self, outputs, target_sizes=None):
+            self.calls.append(target_sizes)
+            h, w = target_sizes[0]
+            dm = np.full((h, w), 4.25, dtype=np.float32)
+            dm[0, 0] = np.nan
+            dm[0, 1] = -2.0
+            dm[0, 2] = np.inf
+            return [{"predicted_depth": _FakeTensor(dm), "focal_length": _FakeTensor([1120.5])}]
+
+    proc = _DepthProProc()
+    d_map, f_px = extract_depth_and_focal(proc, object(), target_hw=(16, 24))
+    assert proc.calls == [[(16, 24)]]
+    assert d_map.shape == (16, 24) and d_map.dtype == np.float32
+    assert float(d_map[0, 0]) == 0.0 and float(d_map[0, 1]) == 0.0 and float(d_map[0, 2]) == 0.0
+    assert abs(float(d_map[5, 5]) - 4.25) < 1e-5
+    assert f_px is not None and abs(f_px - 1120.5) < 1e-3
+
+    # 3) Fallback processor without post_process_depth_estimation (raw predicted_depth + resize)
+    class _RawOut:
+        def __init__(self, arr):
+            self.predicted_depth = arr
+
+    raw_out = _RawOut(np.full((1, 8, 12), 7.5, dtype=np.float32))
+    resize_called = []
+    def _fake_resize(arr, wh):
+        resize_called.append(wh)
+        return np.full((wh[1], wh[0]), float(arr.mean()), dtype=np.float32)
+
+    d_fb, f_fb = extract_depth_and_focal(object(), raw_out, target_hw=(16, 24), resize_fn=_fake_resize)
+    assert resize_called == [(24, 16)]
+    assert d_fb.shape == (16, 24) and abs(float(d_fb[0, 0]) - 7.5) < 1e-5
+    assert f_fb is None
+
+    # Pure-numpy resize fallback when resize_fn is None
+    d_np, _ = extract_depth_and_focal(None, raw_out, target_hw=(16, 24))
+    assert d_np.shape == (16, 24) and abs(float(d_np[0, 0]) - 7.5) < 1e-5
+
+    # 4) Focal length clamping to sensible FOV bounds
+    assert clamp_focal_length_px(1100.0, 1280, 720) == 1100.0
+    f_wide = clamp_focal_length_px(50.0, 1280, 720)
+    f_tele = clamp_focal_length_px(20000.0, 1280, 720)
+    assert f_wide is not None and f_wide > 500.0
+    assert f_tele is not None and f_tele < 3000.0
+    assert clamp_focal_length_px(None, 1280, 720) is None
+    assert clamp_focal_length_px(float("nan"), 1280, 720) is None
+    assert clamp_focal_length_px(-10.0, 1280, 720) is None
+
+
+def test_size_aware_tentative_confirmation_for_large_objects():
+    """Iter 4: large rigid object confirms smoothly under viewpoint surface-center shift; small jitter rejected."""
+    cfg = UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.65, min_det_conf=0.25, assoc_dist_m=1.20)
+    eyes = UnifiedEyes(config=cfg)
     R = np.eye(2)
-    T = np.array([0.0, 0.0, cam_h])
+    T = np.array([0.0, 0.0, 1.50])
 
-    true_car_cam = np.array([1.2, -0.75, 6.0], dtype=np.float64)
-    true_car_he = np.array([0.95, 0.75, 2.25], dtype=np.float64)  # 4.5 m length -> 11.25 m when 2.5x inflated!
-    true_wall_cam = np.array(
-        [[x, y, 8.0] for x in np.linspace(-2.0, 2.0, 5) for y in (-0.5, 0.0, 0.5)],
-        dtype=np.float64,
-    )
-
-    for i in range(18):
-        t = i * 0.2
-        # Feed 2.5x inflated detection and 2.5x inflated structural surface points
+    # 4.5 m car whose visible-surface 3D center shifts ~1.4 m between consecutive viewpoints (rear -> side)
+    car_centers = [
+        np.array([2.0, -0.75, 7.0]),
+        np.array([2.2, -0.75, 8.4]),
+        np.array([2.3, -0.75, 9.7]),
+        np.array([2.3, -0.75, 9.8]),
+    ]
+    # Small-scale noisy "person" jumping 1.5 m every frame should NOT confirm
+    person_jumps = [
+        np.array([-2.0, -0.65, 5.0]),
+        np.array([-2.0, -0.65, 6.5]),
+        np.array([-2.0, -0.65, 8.0]),
+        np.array([-2.0, -0.65, 9.5]),
+    ]
+    for i in range(4):
         dets = [
             Detection3D(
                 label="car",
-                center_cam=true_car_cam * inflate,
-                half_extents=true_car_he * inflate,
-                confidence=0.82,
-                track_hint=7,
-                uncertainty_m=0.25 * inflate,
+                center_cam=car_centers[i],
+                half_extents=np.array([0.95, 0.75, 2.25]),
+                confidence=0.85,
+                track_hint=501,
+                uncertainty_m=0.25,
+            ),
+            Detection3D(
+                label="person",
+                center_cam=person_jumps[i],
+                half_extents=np.array([0.28, 0.85, 0.25]),
+                confidence=0.75,
+                track_hint=601,
+                uncertainty_m=0.20,
             ),
         ]
-        eyes_dark.step(
-            FramePacket(
-                timestamp=t,
-                detections=dets,
-                surface_points_cam=true_wall_cam * inflate,
-                surface_labels=["wall"] * len(true_wall_cam),
-                camera_pose_world=(R, T),
-            )
-        )
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=dets, camera_pose_world=(R, T)))
 
-    assert 0.35 <= eyes_dark.depth_scale_factor <= 0.46, (
-        f"Expected depth_scale_factor ~0.40 for 2.5x inflated depth, got {eyes_dark.depth_scale_factor}"
-    )
-    confirmed = eyes_dark.confirmed_objects()
-    assert len(confirmed) == 1 and confirmed[0]["label"] == "car", (
-        f"Inflated car should be recovered & confirmed after online scale calibration, got: {confirmed}"
-    )
-    # Confirmed car world Z should be near true 6.0 m (not 15.0 m!)
-    assert abs(confirmed[0]["xyz"][2] - 6.0) < 1.5, f"Calibrated car Z off: {confirmed[0]['xyz']}"
-    # StructuralMap walls should also reflect calibrated ~8.0 m depth (not 20.0 m!)
-    walls = eyes_dark.structure.confirmed_voxels("wall")
-    assert len(walls) >= 5
-    assert float(np.median(walls[:, 2])) < 11.0, f"StructuralMap walls were not depth-scaled: median Z={np.median(walls[:, 2])}"
-    # Exported scene graph & summary must report depth_scale_factor and history
-    sg = eyes_dark.export_scene_graph()
-    sm = eyes_dark.summary()
-    assert abs(sg["depth_scale_factor"] - eyes_dark.depth_scale_factor) < 1e-3
-    assert abs(sm["depth_scale_factor"] - eyes_dark.depth_scale_factor) < 1e-3
-    assert len(sg["depth_scale_history"]) >= 2
-
-    # Part B: Well-calibrated indoor depth (1.0x) must stay ~1.0
-    eyes_indoor = UnifiedEyes(config=cfg)
-    indoor_dets = [
-        Detection3D(label="chair", center_cam=np.array([-1.0, -1.0, 3.0]), half_extents=np.array([0.28, 0.45, 0.28]), confidence=0.85, track_hint=1),
-        Detection3D(label="desk", center_cam=np.array([1.2, -1.0, 4.0]), half_extents=np.array([0.65, 0.38, 0.35]), confidence=0.82, track_hint=2),
-        Detection3D(label="cabinet", center_cam=np.array([0.0, -0.6, 5.0]), half_extents=np.array([0.45, 0.75, 0.35]), confidence=0.80, track_hint=3),
-        Detection3D(label="backpack", center_cam=np.array([-0.5, -1.2, 2.5]), half_extents=np.array([0.18, 0.24, 0.14]), confidence=0.78, track_hint=4),
-    ]
-    for i in range(10):
-        eyes_indoor.step(FramePacket(timestamp=i * 0.2, detections=indoor_dets, camera_pose_world=(R, T)))
-
-    assert 0.95 <= eyes_indoor.depth_scale_factor <= 1.05, (
-        f"Well-calibrated indoor scene should keep depth_scale_factor ~1.0, got {eyes_indoor.depth_scale_factor}"
-    )
-    assert len(eyes_indoor.confirmed_objects()) == 4
+    confirmed = eyes.confirmed_objects()
+    labels = [o["label"] for o in confirmed]
+    assert labels == ["car"], f"Expected only the 4.5m car to confirm under 1.4m viewpoint shift, got: {confirmed}"
+    assert not hasattr(eyes, "depth_scale_factor")
+    assert "depth_scale_factor" not in eyes.summary()
+    assert "depth_scale_factor" not in eyes.export_scene_graph()
