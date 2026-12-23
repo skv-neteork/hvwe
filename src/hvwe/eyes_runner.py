@@ -84,7 +84,10 @@ from hvwe.eyes import (
     build_universal_vocab,
     clamp_focal_length_px,
     extract_depth_and_focal,
+    is_metric_depth_model,
     resolve_depth_model_id,
+    resolve_focal_length_px,
+    should_use_known_scale,
 )
 from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
 from hvwe.sdk import RightHemisphere
@@ -159,6 +162,8 @@ print(f"[СРЕДА 4 кадра] sky={_sky_share:.3f} nature={_nat_share:.3f} s
 
 OUTDOOR = bool(_sky_share > 0.025 or _str_share > 0.05 or (_nat_share > _ind_share and _ceil_share < 0.02)) if od == 'auto' else (od == '1')
 DEPTH_ID = resolve_depth_model_id(E('HVWE_DEPTH_ID', ''), outdoor=OUTDOOR)
+METRIC_DEPTH = is_metric_depth_model(DEPTH_ID)
+USE_KNOWN_SCALE = should_use_known_scale(DEPTH_ID, env_known_scale=E('HVWE_KNOWN_SCALE', ''))
 _d_dtype = torch.float16 if DEV == 'cuda' else torch.float32
 dproc = AutoImageProcessor.from_pretrained(DEPTH_ID)
 try:
@@ -274,10 +279,17 @@ def floor_pixels(fmask, boxes, n=600, seed=0):
 
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 CX, CY = W / 2.0, H / 2.0
+_F_DEFAULT = F_PX
 GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': []}
 g0 = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY)
 g0_eq = _CLAHE.apply(g0)
 D0, F_DEPTH0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB), return_focal=True)
+F_PX, GEO['f_src'] = resolve_focal_length_px(
+    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0
+)
+if GEO['f_src'] == 'depth_pro':
+    GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
+    KK = (F_PX, W / 2.0, H / 2.0)
 segs0 = floor_segments(g0, m0['floor'])
 MAX_ROLL = float(E('HVWE_MAX_ROLL', '12.0'))
 vps0 = vanishing_points(segs0) if len(segs0) >= 8 else []
@@ -328,22 +340,23 @@ ok, first = cap.read()
 # наклон и фокус: (1) люди — рост любой, но не зависит от дальности, вертикали сходятся; (2) горизонт по линиям пола; (3) пол по глубине
 UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
 GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
-if f_vp:
-    F_PX, GEO['f_src'] = f_vp, 'vanishing points'
-    if not (0.55 * max(W, H) <= F_PX <= 1.85 * max(W, H)): F_PX, GEO['f_src'] = max(W, H) / (2.0 * math.tan(math.radians(CFG['fov']) / 2.0)), 'fov clamped'
-cal = calibrate_from_people(feet_s, head_s, CX, CY, W, H, f_fixed=F_PX if f_vp else None, f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'])
+F_PX, GEO['f_src'] = resolve_focal_length_px(
+    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, vp_focal_px=f_vp
+)
+cal = calibrate_from_people(
+    feet_s, head_s, CX, CY, W, H,
+    f_fixed=(F_PX if GEO['f_src'] in ('depth_pro', 'vanishing points') else None),
+    f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'],
+)
 GEO['people_samples'] = len(feet_s)
 if cal is not None:
     GEO['pitch_people'] = cal[0]
-    if not f_vp and abs(cal[1] - F_PX) > 1e-6:
-        F_PX, GEO['f_src'] = cal[1], 'people (vertical convergence)'
+    F_PX, GEO['f_src'] = resolve_focal_length_px(
+        default_focal_px=_F_DEFAULT, width=W, height=H,
+        depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, people_focal_px=cal[1],
+    )
     UP0, GEO['up_src'] = up_from_pitch_roll(cal[0]), f'people self-calibration ({len(feet_s)} samples)'
-if GEO['f_src'] == 'fov default' and F_DEPTH0 is not None:
-    _f_dp = clamp_focal_length_px(F_DEPTH0, W, H)
-    if _f_dp is not None:
-        F_PX, GEO['f_src'] = _f_dp, 'depth_pro'
-        GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
-        KK = (F_PX, W / 2.0, H / 2.0)
+KK = (F_PX, W / 2.0, H / 2.0)
 if cal is not None:
     pass
 elif UP0 is not None:
@@ -444,6 +457,7 @@ EYES_CFG = UnifiedEyesConfig(
 )
 unified = UnifiedEyes(config=EYES_CFG, hemisphere=None)
 stab = unified.stabilizer
+unified.fov_half_tan = (W / 2.0) / F_PX
 stab.fov_half_tan = (W / 2.0) / F_PX
 DB_WORLD = E('HVWE_DB_PATH', os.path.join(E('HVWE_OUT', '/content/drive/MyDrive/hvwe_vsibench'), 'hvwe_world.db'))
 hemisphere = RightHemisphere(memory_path=DB_WORLD, vector_dim=512, dt=1.0 / max(1.0, float(CFG.get('fps', E('HVWE_E3_FPS', '5.0')))))
@@ -494,7 +508,8 @@ cam = CamRot(g0_eq, RC0, F_PX) if FIXED else None
 RC, FT = RC0, F_PX
 OBJ_BASE, BALL_BASE = 1_000_000, 2_000_000
 floor, masks, last_seg, force_geo = None, m0, -1e9, True
-scale, scale_src, kscale, scale_used = 1.0, 'mono depth (camera height)', [], collections.Counter()
+_default_scale_src = f'metric depth ({DEPTH_ID.split("/")[-1]})' if (METRIC_DEPTH and not USE_KNOWN_SCALE) else 'mono depth (camera height)'
+scale, scale_src, kscale, scale_used = 1.0, _default_scale_src, [], collections.Counter()
 traj = collections.defaultdict(list)        # итоговый объект ядра -> [(t, x, z, predicted, vx, vz, label)]
 raw_by_ref = collections.defaultdict(list)  # итоговый объект -> сырые наблюдения глаз (t, x, z)
 raw_trk = collections.defaultdict(list)     # номер трекера -> сырые наблюдения (t, x, z, у края кадра)
@@ -571,7 +586,7 @@ try:
                 if force_geo or t - last_seg >= CFG['seg_s']:    # пространство: полная разметка в начале и периодически
                     masks, last_seg, force_geo = segment(rgb), t, False
                     timing['segment'] += time.time() - a; a = time.time()
-                D = depth(rgb) * scale
+                D = depth(rgb) if scale == 1.0 else (depth(rgb) * scale)
                 timing['depth'] += time.time() - a; a = time.time()
                 ob = orr.boxes
                 ab = ob.xyxy.cpu().numpy() if ob is not None and len(ob) else np.zeros((0, 4))
@@ -711,7 +726,7 @@ try:
                     else:
                         X, Pw, hgt, dist = X_d, Pw_d, hgt_d, dist_d; sg = 0.06 + 0.1 * dist
                     wm, hm = (x2 - x1) * dist / FT, (y2 - y1) * dist / FT
-                    if ks and c >= CFG['size_conf']:
+                    if USE_KNOWN_SCALE and ks and c >= CFG['size_conf']:
                         meas = {'height': hm, 'len': max(wm, hm), 'diam': wm}.get(ks[0])
                         if ks[0] == 'h_above_floor':
                             meas = lift_depth(0.5 * (x1 + x2), y1, D)[2]
@@ -909,7 +924,7 @@ try:
                         trk_ids[oid_u].update(unified.tracks[oid_u].track_hints)
                         if p.essence_vector is not None:
                             sigs[oid_u] = p.essence_vector
-                ks = known_scale(kscale[-300:], CFG['scale_n'])  # масштаб: калибровка в первые CFG['scale_s'] с, дальше заморожен
+                ks = known_scale(kscale[-300:], CFG['scale_n']) if USE_KNOWN_SCALE else None  # масштаб: калибровка в первые CFG['scale_s'] с, дальше заморожен
                 if ks is not None and abs(ks[0] - 1.0) > 0.05 and n_core % 25 == 0 and t - VSTART <= CFG['scale_s']:
                     k = float(np.clip(ks[0], 0.7, 1.4))
                     if 1 / 3 <= scale * k <= 3:
@@ -1144,7 +1159,7 @@ if ball is not None:                                          # кандидат
         hold_prev = hcur or hold_prev
 M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED else 'moving (landmark map)', frames=n_frames, core_frames=n_core,
          blinks=n_blink, eyes_only=CFG['eyes_only'],
-         geometry=dict(f_px_start=round(float(F_PX), 1), f_px_end=round(float(FT), 1), f_src=GEO['f_src'], pitch_deg=round(pr0[0], 1), roll_deg=round(pr0[1], 1),
+         geometry=dict(f_px_start=round(float(F_PX), 1), f_px_end=round(float(FT), 1), f_src=GEO['f_src'], f_depth_pro=GEO.get('f_depth_pro'), pitch_deg=round(pr0[0], 1), roll_deg=round(pr0[1], 1),
                        up_src=GEO['up_src'], pitch_people=GEO.get('pitch_people'), pitch_vp=GEO.get('pitch_vp'),
                        people_samples=GEO.get('people_samples'), cam_h_m=round(float(H_CAM if FIXED else (floor['cam_h'] if floor else 0)), 2), h_src=GEO['h_src'],
                        fallback=GEO['fallback'] or None, cam_bad_frames=cam.bad if cam else None, cam_rekeys=cam.rekeys if cam else None,

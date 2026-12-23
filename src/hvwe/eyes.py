@@ -60,6 +60,44 @@ def build_universal_vocab(
     return list(dict.fromkeys(base + extra))
 
 
+_METRIC_DEPTH_MARKERS: Tuple[str, ...] = (
+    "depthpro",
+    "depth-pro",
+    "depth_pro",
+    "metric",
+    "unidepth",
+    "zoedepth",
+    "metric3d",
+)
+
+
+def is_metric_depth_model(depth_id: Optional[str]) -> bool:
+    """Return True if `depth_id` refers to a metric depth model outputting absolute meters."""
+    if not depth_id:
+        return False
+    s = str(depth_id).strip().lower()
+    return any(marker in s for marker in _METRIC_DEPTH_MARKERS)
+
+
+def should_use_known_scale(
+    depth_id: Optional[str],
+    env_known_scale: Optional[str] = None,
+) -> bool:
+    """Return whether legacy known-object-size depth rescaling should run.
+
+    Metric depth models already output absolute meters, so known_scale is disabled by default
+    to prevent double-scaling on partial/occluded objects. Explicit `HVWE_KNOWN_SCALE`
+    ('1'/'true'/'yes' or '0'/'false'/'no') overrides the default.
+    """
+    if env_known_scale is not None and str(env_known_scale).strip() != "":
+        val = str(env_known_scale).strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+        if val in ("0", "false", "no", "off"):
+            return False
+    return not is_metric_depth_model(depth_id)
+
+
 def resolve_depth_model_id(
     env_depth_id: Optional[str] = None,
     outdoor: Optional[bool] = None,
@@ -96,6 +134,52 @@ def clamp_focal_length_px(
     f_min = dim / (2.0 * math.tan(math.radians(max_fov_deg) * 0.5))
     f_max = dim / (2.0 * math.tan(math.radians(min_fov_deg) * 0.5))
     return float(np.clip(f_val, f_min, f_max))
+
+
+def resolve_focal_length_px(
+    default_focal_px: float,
+    width: int,
+    height: int,
+    depth_focal_px: Optional[float] = None,
+    vp_focal_px: Optional[float] = None,
+    people_focal_px: Optional[float] = None,
+) -> Tuple[float, str]:
+    """Resolve camera focal length (px) and source label with DepthPro priority.
+
+    Priority:
+      1. Native metric-depth focal length (`depth_focal_px`, e.g. DepthPro), clamped to FOV bounds.
+         Never overwritten by noisy vanishing points, 'fov clamped', or people self-calibration.
+      2. Vanishing-point focal length (`vp_focal_px`) when in [0.55, 1.85] * max(W, H).
+      3. People vertical-convergence focal length (`people_focal_px`) when valid.
+      4. Default FOV focal length (`default_focal_px`), marked 'fov clamped' if `vp_focal_px`
+         was out of bounds and no people focal length was used.
+    """
+    f_dp = clamp_focal_length_px(depth_focal_px, width, height)
+    if f_dp is not None:
+        return f_dp, "depth_pro"
+
+    dim = float(max(int(width), int(height)))
+    f_def = float(default_focal_px)
+    vp_clamped = False
+    if vp_focal_px is not None:
+        try:
+            f_vp = float(vp_focal_px)
+        except (TypeError, ValueError):
+            f_vp = float("nan")
+        if math.isfinite(f_vp) and f_vp > 0.0:
+            if dim > 0.0 and 0.55 * dim <= f_vp <= 1.85 * dim:
+                return f_vp, "vanishing points"
+            vp_clamped = True
+
+    if people_focal_px is not None:
+        try:
+            f_ppl = float(people_focal_px)
+        except (TypeError, ValueError):
+            f_ppl = float("nan")
+        if math.isfinite(f_ppl) and f_ppl > 0.0 and abs(f_ppl - f_def) > 1e-6:
+            return f_ppl, "people (vertical convergence)"
+
+    return f_def, ("fov clamped" if vp_clamped else "fov default")
 
 
 def _to_numpy_f32(val: Any) -> np.ndarray:
@@ -179,8 +263,11 @@ __all__ = [
     "UNIVERSAL_VOCAB",
     "parse_class_list",
     "build_universal_vocab",
+    "is_metric_depth_model",
+    "should_use_known_scale",
     "resolve_depth_model_id",
     "clamp_focal_length_px",
+    "resolve_focal_length_px",
     "extract_depth_and_focal",
     "UnifiedEyes",
     "UnifiedEyesConfig",

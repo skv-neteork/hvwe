@@ -34,8 +34,11 @@ from hvwe.eyes import (
     build_universal_vocab,
     clamp_focal_length_px,
     extract_depth_and_focal,
+    is_metric_depth_model,
     resolve_depth_model_id,
+    resolve_focal_length_px,
     run_video,
+    should_use_known_scale,
 )
 from hvwe.ground import is_object_on_floor
 from hvwe.sdk import RightHemisphere
@@ -967,3 +970,70 @@ def test_size_aware_tentative_confirmation_for_large_objects():
     assert not hasattr(eyes, "depth_scale_factor")
     assert "depth_scale_factor" not in eyes.summary()
     assert "depth_scale_factor" not in eyes.export_scene_graph()
+
+
+def test_metric_depth_model_detection_and_known_scale_gating():
+    """Iter 5: metric depth models disable legacy known_scale rescaling by default (no double-scaling)."""
+    # Metric depth models
+    for mid in (
+        "apple/DepthPro-hf",
+        "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
+        "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf",
+        "Intel/zoedepth-nyu-kitti",
+        "lpiccinelli/unidepth-v2-vitl14",
+        "JUGGHM/Metric3D",
+    ):
+        assert is_metric_depth_model(mid) is True, f"Expected metric depth model: {mid}"
+        assert should_use_known_scale(mid) is False, f"Metric model {mid} must disable known_scale by default"
+        assert should_use_known_scale(mid, env_known_scale="") is False
+        assert should_use_known_scale(mid, env_known_scale="1") is True
+        assert should_use_known_scale(mid, env_known_scale="true") is True
+
+    # Relative depth models & empty values
+    for mid in (
+        "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth-anything/Depth-Anything-V2-Large-hf",
+        "Intel/dpt-large",
+        "",
+        None,
+    ):
+        assert is_metric_depth_model(mid) is False, f"Expected relative/non-metric depth model: {mid}"
+        assert should_use_known_scale(mid) is True
+        assert should_use_known_scale(mid, env_known_scale="0") is False
+
+
+def test_focal_length_priority_depth_pro_beats_vp_and_fov_clamped():
+    """Iter 5: DepthPro native focal length takes priority over fov default, fov clamped, noisy f_vp, and people."""
+    W, H = 1920, 1080
+    f_default = max(W, H) / (2.0 * math.tan(math.radians(70.0) / 2.0))  # ~1371.0 px
+
+    # 1) DepthPro wins over default FOV
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=1520.0)
+    assert src == "depth_pro" and abs(f - 1520.0) < 1e-6
+
+    # 2) DepthPro wins even when up_from_vps returned out-of-bounds f_vp (IMG_0233 'fov clamped' regression!)
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=1520.0, vp_focal_px=12000.0)
+    assert src == "depth_pro" and abs(f - 1520.0) < 1e-6
+
+    # 3) DepthPro wins over noisy in-bounds f_vp and people vertical convergence
+    f, src = resolve_focal_length_px(
+        f_default, W, H, depth_focal_px=1520.0, vp_focal_px=1150.0, people_focal_px=1800.0
+    )
+    assert src == "depth_pro" and abs(f - 1520.0) < 1e-6
+
+    # 4) Extreme DepthPro value is clamped safely while keeping 'depth_pro'
+    f_clamped, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=50.0, vp_focal_px=1150.0)
+    assert src == "depth_pro" and f_clamped == clamp_focal_length_px(50.0, W, H)
+
+    # 5) Clean fallbacks when depth_focal_px is None (non-DepthPro model)
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=None, vp_focal_px=1650.0)
+    assert src == "vanishing points" and abs(f - 1650.0) < 1e-6
+
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=None, vp_focal_px=12000.0)
+    assert src == "fov clamped" and abs(f - f_default) < 1e-6
+
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=None, vp_focal_px=None, people_focal_px=1250.0)
+    assert src == "people (vertical convergence)" and abs(f - 1250.0) < 1e-6
+
+    f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=None)
+    assert src == "fov default" and abs(f - f_default) < 1e-6
