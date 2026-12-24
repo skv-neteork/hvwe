@@ -83,6 +83,7 @@ from hvwe.eyes import (
     DEFAULT_ZMAX_M,
     build_universal_vocab,
     clamp_focal_length_px,
+    depth_focal_scale_factor,
     detect_upright_rotation_cw_deg,
     extract_depth_and_focal,
     is_metric_depth_model,
@@ -94,7 +95,7 @@ from hvwe.eyes import (
     rotate_pose_track_upright,
     should_use_known_scale,
 )
-from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
+from hvwe.ground import fit_floor, fit_floor_6dof, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
 from hvwe.sdk import RightHemisphere
 from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 from hvwe_adapters.vision_yolo_clip import BackgroundFlow
@@ -323,6 +324,14 @@ if GEO['f_src'] in ('external', 'depth_pro'):
     if F_DEPTH0 is not None:
         GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
     KK = (F_PX, W / 2.0, H / 2.0)
+_DEPTH_FOCAL_SCALE = (
+    depth_focal_scale_factor(F_PX, F_DEPTH0)
+    if (METRIC_DEPTH and GEO['f_src'] == 'external' and F_DEPTH0 is not None)
+    else 1.0
+)
+if abs(_DEPTH_FOCAL_SCALE - 1.0) > 1e-4:
+    D0 = D0 * _DEPTH_FOCAL_SCALE
+    GEO['depth_focal_scale'] = round(float(_DEPTH_FOCAL_SCALE), 4)
 segs0 = floor_segments(g0, m0['floor'])
 MAX_ROLL = float(E('HVWE_MAX_ROLL', '12.0'))
 vps0 = vanishing_points(segs0) if len(segs0) >= 8 else []
@@ -416,8 +425,28 @@ if abs(_r0) > MAX_ROLL or not (-5.0 < _p0 < 80.0):
     GEO['fallback'].append(f'roll_clamped_from_{_r0:.1f}deg')
 us, vs = floor_pixels(m0['floor'], [])
 _h_bounds = (0.40, 3.00) if not FIXED else (0.30, 30.0)
-H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX, CX, CY, RC0, bounds=_h_bounds) if len(us) else None
-GEO['h_src'] = 'mono depth of floor'
+H_CAM = None
+_INIT_FLOOR_Y_WORLD = None
+if (
+    EXT_POSES is not None
+    and EXT_POSES.poses
+    and EXT_POSES.pose_mode == 'pose_6dof'
+    and len(us)
+):
+    _p0_ext = EXT_POSES.pose_for_frame(0, fallback_t=VSTART)
+    if _p0_ext is not None:
+        _z0 = D0[vs.clip(0, H - 1), us.clip(0, W - 1)]
+        _kz0 = (_z0 > 0.3) & (_z0 < 0.95 * ZMAX)
+        if int(_kz0.sum()) >= 12:
+            _fpts0 = np.stack([(us - CX) * _z0 / F_PX, (CY - vs) * _z0 / F_PX, _z0], 1)[_kz0]
+            _fl0_6dof = fit_floor_6dof(_fpts0, _p0_ext.R_c2w, _p0_ext.t_c2w, height_bounds=_h_bounds)
+            if _fl0_6dof is not None:
+                H_CAM = float(_fl0_6dof['cam_h'])
+                _INIT_FLOOR_Y_WORLD = float(_fl0_6dof['floor_y_world'])
+                GEO['h_src'] = '6dof world floor'
+if H_CAM is None:
+    H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX, CX, CY, RC0, bounds=_h_bounds) if len(us) else None
+    GEO['h_src'] = 'mono depth of floor'
 if H_CAM is None or not (_h_bounds[0] <= H_CAM <= _h_bounds[1]):
     H_CAM, GEO['h_src'] = CFG['h_default'], 'default'; GEO['fallback'].append('height')
 if (
@@ -506,6 +535,8 @@ EYES_CFG = UnifiedEyesConfig(
     cam_height_m=H_CAM,
 )
 unified = UnifiedEyes(config=EYES_CFG, hemisphere=None)
+if _INIT_FLOOR_Y_WORLD is not None:
+    unified.structure.ground_y = float(_INIT_FLOOR_Y_WORLD)
 stab = unified.stabilizer
 unified.fov_half_tan = (W / 2.0) / F_PX
 stab.fov_half_tan = (W / 2.0) / F_PX
@@ -559,7 +590,7 @@ RC, FT = RC0, F_PX
 OBJ_BASE, BALL_BASE = 1_000_000, 2_000_000
 floor, masks, last_seg, force_geo = None, m0, -1e9, True
 _default_scale_src = f'metric depth ({DEPTH_ID.split("/")[-1]})' if (METRIC_DEPTH and not USE_KNOWN_SCALE) else 'mono depth (camera height)'
-scale, scale_src, kscale, scale_used = 1.0, _default_scale_src, [], collections.Counter()
+scale, scale_src, kscale, scale_used = float(_DEPTH_FOCAL_SCALE), _default_scale_src, [], collections.Counter()
 traj = collections.defaultdict(list)        # итоговый объект ядра -> [(t, x, z, predicted, vx, vz, label)]
 raw_by_ref = collections.defaultdict(list)  # итоговый объект -> сырые наблюдения глаз (t, x, z)
 raw_trk = collections.defaultdict(list)     # номер трекера -> сырые наблюдения (t, x, z, у края кадра)
@@ -716,17 +747,51 @@ try:
                         iou = ix / ((b[2] - b[0]) * (b[3] - b[1]) + (pb[:, 2] - pb[:, 0]) * (pb[:, 3] - pb[:, 1]) - ix + 1e-9)
                         j = int(np.argmax(iou)); best = iou[j]
                     kps.append(pk[j] if j >= 0 and best > 0.5 else None)
-                if not FIXED:                                       # движущаяся камера: пол по маске + глубине (RANSAC) каждый кадр ядра
+                if not FIXED:                                       # движущаяся камера: пол по маске + глубине (RANSAC / 6-DoF world floor)
                     us, vs = floor_pixels(masks['floor'], list(ab), 400, n_core)
                     z = D[vs.clip(0, H - 1), us.clip(0, W - 1)]
                     kz = (z > 0.3) & (z < 0.95 * ZMAX)
                     fpts = np.stack([(us - CX) * z / FT, (CY - vs) * z / FT, z], 1)[kz]
-                    fl = fit_floor(fpts)
-                    floor = ({'n': (0.85*floor['n']+0.15*fl['n'])/np.linalg.norm(0.85*floor['n']+0.15*fl['n']), 'd': 0.85*floor['d']+0.15*fl['d'], 'cam_h': 0.9*floor['cam_h']+0.1*fl['cam_h']} if (fl and floor) else (fl or floor))
-                    if floor is not None and not _ext_is_6dof:
-                        _h_lo, _h_hi = EYES_CFG.cam_height_bounds
-                        if _h_lo <= floor['cam_h'] <= _h_hi:
-                            unified.cam_h = float(np.clip(0.85 * unified.cam_h + 0.15 * float(floor['cam_h']), _h_lo, _h_hi))
+                    if _ext_is_6dof and _cam_pose_override is not None and np.asarray(_cam_pose_override[0]).shape == (3, 3):
+                        _R6, _t6 = _cam_pose_override[0], _cam_pose_override[1]
+                        fl = fit_floor_6dof(fpts, _R6, _t6, height_bounds=EYES_CFG.cam_height_bounds)
+                        if fl is not None:
+                            _fy_w = (
+                                0.85 * float(floor['floor_y_world']) + 0.15 * float(fl['floor_y_world'])
+                                if (floor is not None and 'floor_y_world' in floor)
+                                else float(fl['floor_y_world'])
+                            )
+                            _ch = float(_t6[1]) - _fy_w
+                            floor = {
+                                'n': fl['n'],
+                                'd': -_ch,
+                                'cam_h': _ch,
+                                'floor_y_world': _fy_w,
+                                'pitch_deg': fl['pitch_deg'],
+                                'inliers': fl['inliers'],
+                            }
+                            unified.structure.ground_y = float(_fy_w)
+                            GEO['h_src'] = '6dof world floor'
+                        elif floor is not None and 'floor_y_world' in floor:
+                            _fy_w = float(floor['floor_y_world'])
+                            _ch = float(_t6[1]) - _fy_w
+                            _n_cam = _R6.T @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                            _n_cam = _n_cam / max(1e-9, float(np.linalg.norm(_n_cam)))
+                            floor = {
+                                'n': _n_cam,
+                                'd': -_ch,
+                                'cam_h': _ch,
+                                'floor_y_world': _fy_w,
+                                'pitch_deg': float(np.degrees(np.arctan2(_n_cam[2], _n_cam[1]))),
+                                'inliers': floor.get('inliers', 0.0),
+                            }
+                    else:
+                        fl = fit_floor(fpts)
+                        floor = ({'n': (0.85*floor['n']+0.15*fl['n'])/np.linalg.norm(0.85*floor['n']+0.15*fl['n']), 'd': 0.85*floor['d']+0.15*fl['d'], 'cam_h': 0.9*floor['cam_h']+0.1*fl['cam_h']} if (fl and floor) else (fl or floor))
+                        if floor is not None:
+                            _h_lo, _h_hi = EYES_CFG.cam_height_bounds
+                            if _h_lo <= floor['cam_h'] <= _h_hi:
+                                unified.cam_h = float(np.clip(0.85 * unified.cam_h + 0.15 * float(floor['cam_h']), _h_lo, _h_hi))
                     if not _ext_is_6dof:
                         bg = bgf.step(rgb, D, [tuple(b) for b in ab], FT)
                         if bg is not None and len(fpts) >= 12:

@@ -14,6 +14,7 @@ import pytest
 from hvwe.anomaly_gate import FamiliarSceneMonitor
 from hvwe.contracts import SensoryPulse
 from hvwe.deep_sleep import (
+    AlignmentInfo,
     DeepSleepConfig,
     DeepSleepConsolidator,
     EpisodeData,
@@ -27,11 +28,13 @@ from hvwe.eyes import (
     PoseTrack,
     UnifiedEyes,
     UnifiedEyesConfig,
+    depth_focal_scale_factor,
     load_poses,
     parse_eyes_runner_args,
     resolve_focal_length_px,
     resolve_geometry_mode,
 )
+from hvwe.ground import fit_floor_6dof, ray_floor
 from hvwe.pose_io import (
     PoseSample,
     _rotmat_to_quat_xyzw,
@@ -1098,3 +1101,184 @@ def test_load_poses_spatialcapture_real_visits_if_present():
         assert math.isclose(tr.summary()["path_length_m"], exp_path, abs_tol=1e-2)
         tr_up = rotate_pose_track_upright(tr, 90)
         assert math.isclose(tr_up.summary()["path_length_m"], exp_path, abs_tol=1e-2)
+
+
+# ------------------------------------------------------------------ 7. SE(2)+dy Deep Sleep alignment & refusal
+
+
+def test_deep_sleep_se2_dy_alignment_recovery_and_real_move():
+    rng = np.random.default_rng(42)
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig())
+
+    # Visit 1 in world frame A
+    gt_v1 = {
+        "desk": np.array([1.2, -0.5, 2.0]),
+        "chair": np.array([2.8, -0.8, 3.6]),
+        "shelf": np.array([-1.5, 0.2, 4.2]),
+        "cabinet": np.array([4.0, -0.3, 0.8]),
+        "bottle": np.array([1.3, -0.1, 2.1]),  # will genuinely move in visit 2
+    }
+    ep1 = EpisodeData(
+        episode_id="room_v1",
+        space_id=7,
+        timestamp=0.0,
+        observed_bounds=([-3.0, -2.0, -1.0], [6.0, 2.0, 6.0]),
+        objects=[EpisodeObject(lbl, pos.copy(), sigma_m=0.22) for lbl, pos in gt_v1.items()],
+    )
+    rep1 = ds.consolidate_episode(ep1)
+    assert rep1.alignment.status == "first_episode"
+    assert rep1.created_count == 5
+
+    # Construct Visit 2 in a different ARKit session frame B:
+    # p_mem = R(yaw_true) @ p_ep + t_true, y_mem = y_ep + dy_true
+    yaw_true_deg = 127.0
+    rad = math.radians(yaw_true_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    R_b2a = np.array([[c, s], [-s, c]], dtype=np.float64)
+    t_b2a = np.array([3.4, -2.1], dtype=np.float64)
+    dy_b2a = 0.65
+
+    def to_session_b(p_mem: np.ndarray, noise_std: float = 0.05) -> np.ndarray:
+        xz_b = R_b2a.T @ (p_mem[[0, 2]] - t_b2a)
+        y_b = float(p_mem[1]) - dy_b2a
+        return np.array([xz_b[0], y_b, xz_b[1]], dtype=np.float64) + rng.normal(0.0, noise_std, size=3)
+
+    # Bottle genuinely moves +2.2m in memory frame
+    bottle_moved_mem = gt_v1["bottle"] + np.array([2.2, 0.0, 0.0])
+    v2_objs = [
+        EpisodeObject("desk", to_session_b(gt_v1["desk"], 0.05), sigma_m=0.22),
+        EpisodeObject("chair", to_session_b(gt_v1["chair"], 0.05), sigma_m=0.22),
+        EpisodeObject("shelf", to_session_b(gt_v1["shelf"], 0.05), sigma_m=0.22),
+        EpisodeObject("cabinet", to_session_b(gt_v1["cabinet"], 0.05), sigma_m=0.22),
+        EpisodeObject("bottle", to_session_b(bottle_moved_mem, 0.04), sigma_m=0.20),
+    ]
+    cam_traj_mem = np.array([[0.0, 0.5, 0.0], [1.5, 0.5, 2.0], [3.0, 0.5, 2.5]], dtype=np.float64)
+    cam_traj_b = np.array([to_session_b(p, 0.0) for p in cam_traj_mem], dtype=np.float64)
+    ep2 = EpisodeData(
+        episode_id="room_v2",
+        space_id=7,
+        timestamp=120.0,
+        objects=v2_objs,
+        camera_trajectory=cam_traj_b,
+    )
+    rep2 = ds.consolidate_episode(ep2)
+    rep2_dict = rep2.to_dict()
+
+    assert rep2.alignment.status == "aligned"
+    assert rep2.alignment.inliers == 4
+    assert rep2.alignment.residual_m < 0.20
+    # Recovered yaw, tx, tz, dy match ground truth closely
+    yaw_err = abs(((rep2.alignment.yaw_deg - yaw_true_deg + 180.0) % 360.0) - 180.0)
+    assert yaw_err < 3.0
+    assert abs(rep2.alignment.tx - t_b2a[0]) < 0.25
+    assert abs(rep2.alignment.tz - t_b2a[1]) < 0.25
+    assert abs(rep2.alignment.dy - dy_b2a) < 0.15
+
+    # 4 stationary landmarks merged, bottle detected as genuine MOVED_LANDMARK
+    assert rep2.merged_count == 4
+    assert rep2.created_count == 0
+    moved = [a for a in rep2.preserved_anomalies if a["kind"] == "MOVED_LANDMARK"]
+    assert len(moved) == 1 and moved[0]["label"] == "bottle"
+    assert abs(moved[0]["shift_m"] - 2.2) < 0.30
+    # Backward-compatible to_dict includes alignment dict
+    assert "alignment" in rep2_dict and rep2_dict["alignment"]["status"] == "aligned"
+    conn.close()
+
+
+def test_deep_sleep_safe_refusal_non_matching_rooms_no_false_moves():
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig())
+
+    # Room A: 5 objects
+    ep_a = EpisodeData(
+        episode_id="room_a",
+        space_id=9,
+        timestamp=0.0,
+        observed_bounds=([-3.0, -2.0, -3.0], [5.0, 2.0, 5.0]),
+        objects=[
+            EpisodeObject("chair", np.array([0.0, -0.6, 1.0])),
+            EpisodeObject("chair", np.array([2.5, -0.6, 1.0])),
+            EpisodeObject("tv", np.array([1.2, 0.5, 4.0])),
+            EpisodeObject("bottle", np.array([0.5, -0.2, 2.0])),
+            EpisodeObject("box", np.array([-1.0, -0.8, 0.5])),
+        ],
+    )
+    ds.consolidate_episode(ep_a)
+
+    # Room B: completely different geometry (same labels, incompatible distances/heights)
+    ep_b = EpisodeData(
+        episode_id="room_b",
+        space_id=9,
+        timestamp=60.0,
+        observed_bounds=([-4.0, -2.0, -4.0], [6.0, 2.0, 6.0]),
+        objects=[
+            EpisodeObject("chair", np.array([0.0, -0.5, 0.0])),
+            EpisodeObject("chair", np.array([5.8, -1.4, 0.0])),
+            EpisodeObject("tv", np.array([-2.5, -1.2, 5.5])),
+            EpisodeObject("bottle", np.array([3.5, 0.8, -2.0])),
+        ],
+    )
+    rep_b = ds.consolidate_episode(ep_b)
+
+    assert rep_b.alignment.status == "unaligned"
+    assert rep_b.alignment.reason != ""
+    assert rep_b.merged_count == 0
+    assert rep_b.pruned_noise == 0
+    assert rep_b.created_count == 4
+    # Crucially: ZERO false MOVED_LANDMARK and ZERO false MISSING_LANDMARK
+    assert not any(a["kind"] == "MOVED_LANDMARK" for a in rep_b.preserved_anomalies)
+    assert not any(a["kind"] == "MISSING_LANDMARK" for a in rep_b.preserved_anomalies)
+    # All 5 room A + 4 room B landmarks kept without corrupting room A
+    assert len(ds.get_landmarks(9)) == 9
+    conn.close()
+
+
+# ------------------------------------------------------------------ 8. pose_6dof cam_h & world floor consistency
+
+
+def test_pose_6dof_world_floor_and_cam_h_consistency():
+    rng = np.random.default_rng(7)
+    # Simulate SpatialCapture ARKit session:
+    # ARKit world Y=0 is session start height, true floor is at y_world = -0.82m,
+    # phone is held at y_world = +0.53m -> true cam_h above floor = 0.53 - (-0.82) = 1.35m.
+    floor_y_true = -0.82
+    t_c2w = np.array([1.2, 0.53, -0.4], dtype=np.float64)
+    # Camera pitched down 22 deg (+X right, +Y up, +Z forward -> +rot_x tilts +Z down), rolled 5 deg, yawed 35 deg
+    R_c2w = _rot_y(35.0) @ _rot_x(22.0) @ _rot_z(5.0)
+    assert math.isclose(float(np.linalg.det(R_c2w)), 1.0, abs_tol=1e-9)
+
+    # Generate floor points in world frame at y = floor_y_true (+ small depth noise & 10% outliers)
+    xs_w = rng.uniform(-1.5, 3.5, size=180)
+    zs_w = rng.uniform(0.5, 5.0, size=180)
+    ys_w = np.full(180, floor_y_true) + rng.normal(0.0, 0.02, size=180)
+    ys_w[:15] += rng.uniform(0.4, 1.2, size=15)  # furniture/outlier contamination
+    pts_w = np.stack([xs_w, ys_w, zs_w], axis=1)
+    pts_cam = (pts_w - t_c2w[None, :]) @ R_c2w  # world -> cam
+    pts_cam = pts_cam[pts_cam[:, 2] > 0.4]
+
+    fl = fit_floor_6dof(pts_cam, R_c2w, t_c2w)
+    assert fl is not None
+    assert math.isclose(fl["floor_y_world"], floor_y_true, abs_tol=0.04)
+    assert math.isclose(fl["cam_h"], 1.35, abs_tol=0.04)
+    assert 1.1 <= fl["cam_h"] <= 1.5
+
+    # Verify ray_floor lifted point lands on y_world == floor_y_world in the 6-DoF world frame!
+    K = (1450.0, 720.0, 960.0)
+    X_cam = ray_floor(720.0, 1400.0, K, fl)
+    assert X_cam is not None
+    X_world = R_c2w @ X_cam + t_c2w
+    assert math.isclose(float(X_world[1]), fl["floor_y_world"], abs_tol=1e-6)
+
+    # Verify StructuralMap uses floor_y_world as ground_y (not ARKit Y=0)
+    smap = StructuralMap(voxel_size_m=0.20, min_hits=2, ground_y=fl["floor_y_world"])
+    for _ in range(3):
+        smap.integrate_points(t_c2w, pts_w[:40], carve_free=True)
+    assert len(smap.confirmed_voxels("floor")) > 0
+
+    # Verify depth_focal_scale_factor for DepthPro focal mismatch (e.g. 1456 vs 1748 -> 0.833)
+    s_v1 = depth_focal_scale_factor(1456.1, 1747.7)
+    assert math.isclose(s_v1, 1456.1 / 1747.7, rel_tol=1e-6)
+    assert math.isclose(1.85 * depth_focal_scale_factor(1449.1, 1842.5), 1.4549, abs_tol=1e-3)
+    assert depth_focal_scale_factor(None, 1747.7) == 1.0
+    assert depth_focal_scale_factor(1456.1, 100.0) == 1.0  # out-of-bounds guard

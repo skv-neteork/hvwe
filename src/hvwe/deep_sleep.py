@@ -37,6 +37,14 @@ class DeepSleepConfig:
     prune_transient_min_absent: int = 1
     visibility_radius_m: float = 6.0
     distill_to_property_memory: bool = True
+    enable_alignment: bool = True
+    align_min_inliers: int = 3
+    align_min_inlier_ratio: float = 0.35
+    align_dist_tol_m: float = 0.45
+    align_dy_tol_m: float = 0.45
+    align_inlier_thresh_m: float = 0.55
+    align_max_residual_m: float = 0.45
+    align_min_baseline_m: float = 0.40
 
 
 @dataclass
@@ -131,6 +139,34 @@ class ConsolidatedLandmark:
 
 
 @dataclass
+class AlignmentInfo:
+    """Result of gravity-aligned SE(2)+dy episode-to-memory frame alignment."""
+
+    status: str = "first_episode"  # "first_episode" | "aligned" | "unaligned" | "disabled"
+    yaw_deg: float = 0.0
+    tx: float = 0.0
+    tz: float = 0.0
+    dy: float = 0.0
+    inliers: int = 0
+    inlier_ratio: float = 0.0
+    residual_m: float = 0.0
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": str(self.status),
+            "yaw_deg": round(float(self.yaw_deg), 3),
+            "tx": round(float(self.tx), 4),
+            "tz": round(float(self.tz), 4),
+            "dy": round(float(self.dy), 4),
+            "inliers": int(self.inliers),
+            "inlier_ratio": round(float(self.inlier_ratio), 4),
+            "residual_m": round(float(self.residual_m), 4),
+            "reason": str(self.reason),
+        }
+
+
+@dataclass
 class SleepReport:
     """Summary of a Deep Sleep consolidation pass."""
 
@@ -143,6 +179,7 @@ class SleepReport:
     sigma_after_mean_m: float = 0.0
     permanence_counts: Dict[str, int] = field(default_factory=dict)
     world_commits_recorded: int = 0
+    alignment: AlignmentInfo = field(default_factory=AlignmentInfo)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -155,6 +192,7 @@ class SleepReport:
             "sigma_after_mean_m": round(float(self.sigma_after_mean_m), 5),
             "permanence_counts": dict(self.permanence_counts),
             "world_commits_recorded": int(self.world_commits_recorded),
+            "alignment": self.alignment.to_dict(),
         }
 
 
@@ -363,9 +401,281 @@ class DeepSleepConsolidator:
 
     # ------------------------------------------------------------------ core steps
 
-    def _align_episode_frame(self, episode: EpisodeData) -> EpisodeData:
-        # TODO(v0.4): gravity-aligned SE(2) loop closure
-        return episode
+    @staticmethod
+    def _kabsch_2d(src_xz: np.ndarray, dst_xz: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Closed-form proper 2D rigid transform R (det=+1) and t minimizing ||R @ src + t - dst||."""
+        p_mean = np.mean(src_xz, axis=0)
+        q_mean = np.mean(dst_xz, axis=0)
+        pc = src_xz - p_mean
+        qc = dst_xz - q_mean
+        H = pc.T @ qc
+        U, _S, Vt = np.linalg.svd(H)
+        V = Vt.T
+        R = V @ U.T
+        if float(np.linalg.det(R)) < 0.0:
+            V[:, -1] *= -1.0
+            R = V @ U.T
+        t = q_mean - R @ p_mean
+        return R, t
+
+    @staticmethod
+    def _apply_se2_dy_episode(
+        episode: EpisodeData,
+        R: np.ndarray,
+        t_xz: np.ndarray,
+        dy: float,
+    ) -> EpisodeData:
+        """Return a transformed copy of EpisodeData in the memory frame."""
+        new_objs: List[EpisodeObject] = []
+        for obj in episode.objects:
+            xz_new = R @ obj.xyz[[0, 2]] + t_xz
+            xyz_new = np.array([float(xz_new[0]), float(obj.xyz[1]) + float(dy), float(xz_new[1])], dtype=np.float64)
+            new_objs.append(
+                EpisodeObject(
+                    label=obj.label,
+                    xyz=xyz_new,
+                    size=obj.size.copy(),
+                    sigma_m=obj.sigma_m,
+                    confidence=obj.confidence,
+                    obs_count=obj.obs_count,
+                    visual_emb=obj.visual_emb.copy() if obj.visual_emb is not None else None,
+                    external_ref=obj.external_ref,
+                    metadata=dict(obj.metadata),
+                )
+            )
+
+        new_bounds = episode.observed_bounds
+        if episode.observed_bounds is not None:
+            bmin = np.asarray(episode.observed_bounds[0], dtype=np.float64).reshape(3)
+            bmax = np.asarray(episode.observed_bounds[1], dtype=np.float64).reshape(3)
+            corners = np.array(
+                [
+                    [x, y, z]
+                    for x in (bmin[0], bmax[0])
+                    for y in (bmin[1], bmax[1])
+                    for z in (bmin[2], bmax[2])
+                ],
+                dtype=np.float64,
+            )
+            c_xz = corners[:, [0, 2]] @ R.T + t_xz[None, :]
+            c_y = corners[:, 1] + float(dy)
+            c_all = np.stack([c_xz[:, 0], c_y, c_xz[:, 1]], axis=1)
+            new_bounds = (c_all.min(axis=0).tolist(), c_all.max(axis=0).tolist())
+
+        new_traj = episode.camera_trajectory
+        if episode.camera_trajectory is not None:
+            traj = np.asarray(episode.camera_trajectory, dtype=np.float64).reshape(-1, 3)
+            if len(traj) > 0:
+                t_xz_all = traj[:, [0, 2]] @ R.T + t_xz[None, :]
+                t_y_all = traj[:, 1] + float(dy)
+                new_traj = np.stack([t_xz_all[:, 0], t_y_all, t_xz_all[:, 1]], axis=1)
+            else:
+                new_traj = traj.copy()
+
+        return EpisodeData(
+            episode_id=episode.episode_id,
+            space_id=episode.space_id,
+            timestamp=episode.timestamp,
+            objects=new_objs,
+            structure=episode.structure,
+            observed_bounds=new_bounds,
+            camera_trajectory=new_traj,
+        )
+
+    def _align_episode_frame(
+        self,
+        episode: EpisodeData,
+        existing: Optional[Sequence[ConsolidatedLandmark]] = None,
+    ) -> Tuple[EpisodeData, AlignmentInfo]:
+        """Gravity-aligned SE(2)+dy alignment of an episode into memory landmark frame.
+
+        Uses same-label pairwise distance-preservation voting + 2D Kabsch refinement
+        with CoMP-style safe refusal when geometrically consistent inliers are insufficient.
+        """
+        cfg = self.config
+        if not cfg.enable_alignment:
+            return episode, AlignmentInfo(status="disabled", reason="alignment_disabled")
+
+        mem = list(existing) if existing is not None else self.get_landmarks(space_id=int(episode.space_id))
+        if not mem:
+            return episode, AlignmentInfo(status="first_episode", reason="empty_memory")
+        if not episode.objects:
+            return episode, AlignmentInfo(status="unaligned", reason="empty_episode")
+
+        # Candidate same-label correspondences (mem_idx, ep_idx)
+        cands: List[Tuple[int, int]] = []
+        for li, lm in enumerate(mem):
+            lm_lbl = _norm_label(lm.label)
+            for oi, obj in enumerate(episode.objects):
+                if _norm_label(obj.label) == lm_lbl:
+                    cands.append((li, oi))
+
+        min_inliers = max(2, int(cfg.align_min_inliers))
+        if len(cands) < min_inliers:
+            return episode, AlignmentInfo(
+                status="unaligned",
+                reason=f"insufficient_candidates:{len(cands)}<{min_inliers}",
+            )
+
+        mem_xyz = np.array([lm.xyz for lm in mem], dtype=np.float64)
+        ep_xyz = np.array([o.xyz for o in episode.objects], dtype=np.float64)
+        inlier_thr = float(cfg.align_inlier_thresh_m)
+        dy_tol = float(cfg.align_dy_tol_m)
+        dist_tol = float(cfg.align_dist_tol_m)
+        min_base = float(cfg.align_min_baseline_m)
+
+        def _score_transform(R_mat: np.ndarray, t_vec: np.ndarray, dy_val: float) -> Tuple[List[Tuple[int, int]], float]:
+            pred_xz = ep_xyz[:, [0, 2]] @ R_mat.T + t_vec[None, :]
+            pred_y = ep_xyz[:, 1] + dy_val
+            pred = np.stack([pred_xz[:, 0], pred_y, pred_xz[:, 1]], axis=1)
+            scored: List[Tuple[float, int, int]] = []
+            for li, oi in cands:
+                if abs(float(pred[oi, 1] - mem_xyz[li, 1])) > dy_tol:
+                    continue
+                err = float(np.linalg.norm(pred[oi] - mem_xyz[li]))
+                if err <= inlier_thr:
+                    scored.append((err, li, oi))
+            scored.sort(key=lambda x: x[0])
+            used_l: set = set()
+            used_o: set = set()
+            inliers: List[Tuple[int, int]] = []
+            sq_errs: List[float] = []
+            for err, li, oi in scored:
+                if li in used_l or oi in used_o:
+                    continue
+                used_l.add(li)
+                used_o.add(oi)
+                inliers.append((li, oi))
+                sq_errs.append(err * err)
+            rms = math.sqrt(sum(sq_errs) / len(sq_errs)) if sq_errs else float("inf")
+            return inliers, rms
+
+        best_inliers: List[Tuple[int, int]] = []
+        best_rms: float = float("inf")
+        best_tf: Optional[Tuple[np.ndarray, np.ndarray, float]] = None
+
+        # Always evaluate identity hypothesis first (already-aligned frames)
+        id_R = np.eye(2, dtype=np.float64)
+        id_t = np.zeros(2, dtype=np.float64)
+        id_inl, id_rms = _score_transform(id_R, id_t, 0.0)
+        if id_inl:
+            best_inliers, best_rms, best_tf = id_inl, id_rms, (id_R, id_t, 0.0)
+
+        # Pairwise distance-preservation hypotheses
+        n_c = len(cands)
+        for a in range(n_c):
+            li1, oi1 = cands[a]
+            for b in range(a + 1, n_c):
+                li2, oi2 = cands[b]
+                if li1 == li2 or oi1 == oi2:
+                    continue
+                vq = mem_xyz[li2, [0, 2]] - mem_xyz[li1, [0, 2]]
+                vp = ep_xyz[oi2, [0, 2]] - ep_xyz[oi1, [0, 2]]
+                dq = float(np.linalg.norm(vq))
+                dp = float(np.linalg.norm(vp))
+                if dq < min_base or dp < min_base:
+                    continue
+                if abs(dq - dp) > dist_tol:
+                    continue
+                dy_q = float(mem_xyz[li2, 1] - mem_xyz[li1, 1])
+                dy_p = float(ep_xyz[oi2, 1] - ep_xyz[oi1, 1])
+                if abs(dy_q - dy_p) > dy_tol:
+                    continue
+
+                uq = vq / dq
+                up = vp / dp
+                c_ang = float(np.dot(up, uq))
+                s_ccw = float(up[0] * uq[1] - up[1] * uq[0])
+                R_h = np.array([[c_ang, -s_ccw], [s_ccw, c_ang]], dtype=np.float64)
+                t_h = 0.5 * (
+                    (mem_xyz[li1, [0, 2]] - R_h @ ep_xyz[oi1, [0, 2]])
+                    + (mem_xyz[li2, [0, 2]] - R_h @ ep_xyz[oi2, [0, 2]])
+                )
+                dy_h = 0.5 * (
+                    float(mem_xyz[li1, 1] - ep_xyz[oi1, 1])
+                    + float(mem_xyz[li2, 1] - ep_xyz[oi2, 1])
+                )
+
+                inl, rms = _score_transform(R_h, t_h, dy_h)
+                if len(inl) > len(best_inliers) or (len(inl) == len(best_inliers) and rms < best_rms):
+                    best_inliers, best_rms, best_tf = inl, rms, (R_h, t_h, dy_h)
+
+        denom = max(1, min(len(mem), len(episode.objects)))
+        if best_tf is None or len(best_inliers) < min_inliers:
+            return episode, AlignmentInfo(
+                status="unaligned",
+                inliers=len(best_inliers),
+                inlier_ratio=float(len(best_inliers) / denom),
+                residual_m=0.0 if not math.isfinite(best_rms) else float(best_rms),
+                reason=f"insufficient_inliers:{len(best_inliers)}<{min_inliers}",
+            )
+
+        # 2D Kabsch least-squares refinement + 1 re-matching pass
+        R_ref, t_ref, dy_ref = best_tf
+        for _ in range(2):
+            src_xz = np.array([ep_xyz[oi, [0, 2]] for _li, oi in best_inliers], dtype=np.float64)
+            dst_xz = np.array([mem_xyz[li, [0, 2]] for li, _oi in best_inliers], dtype=np.float64)
+            R_ref, t_ref = self._kabsch_2d(src_xz, dst_xz)
+            dy_ref = float(np.median([mem_xyz[li, 1] - ep_xyz[oi, 1] for li, oi in best_inliers]))
+            new_inl, new_rms = _score_transform(R_ref, t_ref, dy_ref)
+            if len(new_inl) >= len(best_inliers):
+                best_inliers, best_rms = new_inl, new_rms
+            else:
+                break
+
+        inlier_ratio = float(len(best_inliers) / denom)
+        yaw_deg = float(math.degrees(math.atan2(float(R_ref[0, 1]), float(R_ref[0, 0]))))
+
+        # CoMP-style safe refusal gates
+        if len(best_inliers) < min_inliers:
+            return episode, AlignmentInfo(
+                status="unaligned",
+                yaw_deg=yaw_deg,
+                tx=float(t_ref[0]),
+                tz=float(t_ref[1]),
+                dy=float(dy_ref),
+                inliers=len(best_inliers),
+                inlier_ratio=inlier_ratio,
+                residual_m=float(best_rms) if math.isfinite(best_rms) else 0.0,
+                reason=f"insufficient_inliers:{len(best_inliers)}<{min_inliers}",
+            )
+        if inlier_ratio < float(cfg.align_min_inlier_ratio):
+            return episode, AlignmentInfo(
+                status="unaligned",
+                yaw_deg=yaw_deg,
+                tx=float(t_ref[0]),
+                tz=float(t_ref[1]),
+                dy=float(dy_ref),
+                inliers=len(best_inliers),
+                inlier_ratio=inlier_ratio,
+                residual_m=float(best_rms),
+                reason=f"low_inlier_ratio:{inlier_ratio:.3f}<{cfg.align_min_inlier_ratio:.3f}",
+            )
+        if not math.isfinite(best_rms) or best_rms > float(cfg.align_max_residual_m):
+            return episode, AlignmentInfo(
+                status="unaligned",
+                yaw_deg=yaw_deg,
+                tx=float(t_ref[0]),
+                tz=float(t_ref[1]),
+                dy=float(dy_ref),
+                inliers=len(best_inliers),
+                inlier_ratio=inlier_ratio,
+                residual_m=float(best_rms) if math.isfinite(best_rms) else 0.0,
+                reason=f"high_residual:{best_rms:.3f}>{cfg.align_max_residual_m:.3f}",
+            )
+
+        aligned_ep = self._apply_se2_dy_episode(episode, R_ref, t_ref, dy_ref)
+        return aligned_ep, AlignmentInfo(
+            status="aligned",
+            yaw_deg=yaw_deg,
+            tx=float(t_ref[0]),
+            tz=float(t_ref[1]),
+            dy=float(dy_ref),
+            inliers=len(best_inliers),
+            inlier_ratio=inlier_ratio,
+            residual_m=float(best_rms),
+            reason="ok",
+        )
 
     def _is_position_observed(self, pos_world: np.ndarray, episode: EpisodeData) -> bool:
         """3-tier visibility check; returns False (no absence penalty) if no coverage data."""
@@ -471,35 +781,38 @@ class DeepSleepConsolidator:
 
     def consolidate_episode(self, episode: EpisodeData) -> SleepReport:
         """Consolidate one waking episode into persistent SQLite landmark memory."""
-        ep = self._align_episode_frame(episode)
         cfg = self.config
-        space_id = int(ep.space_id)
-        ts = float(ep.timestamp)
+        space_id = int(episode.space_id)
+        ts = float(episode.timestamp)
         prior_episodes = self._count_prior_episodes(space_id)
 
         existing = self.get_landmarks(space_id=space_id)
+        ep, align_info = self._align_episode_frame(episode, existing=existing)
+        is_unaligned = align_info.status == "unaligned"
+
         sigma_before = (
             float(np.mean([lm.sigma_m for lm in existing]))
             if existing
             else (float(np.mean([o.sigma_m for o in ep.objects])) if ep.objects else 0.0)
         )
 
-        # 1. Same-frame Mahalanobis + AABB IoU matching
+        # 1. Same-frame Mahalanobis + AABB IoU matching (skipped when episode frame is unaligned)
         candidates: List[Tuple[float, int, int]] = []
-        for li, lm in enumerate(existing):
-            lm_lbl = _norm_label(lm.label)
-            for oi, obj in enumerate(ep.objects):
-                if _norm_label(obj.label) != lm_lbl:
-                    continue
-                dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-                d_maha = dist / max(1e-6, comb_sigma)
-                iou = _aabb_iou_3d(lm.xyz, lm.size, obj.xyz, obj.size)
-                if (d_maha <= cfg.mahalanobis_thresh and dist <= cfg.max_match_dist_m) or (
-                    iou >= cfg.iou_thresh and dist <= cfg.max_match_dist_m * 1.5
-                ):
-                    score = d_maha - iou
-                    candidates.append((score, li, oi))
+        if not is_unaligned:
+            for li, lm in enumerate(existing):
+                lm_lbl = _norm_label(lm.label)
+                for oi, obj in enumerate(ep.objects):
+                    if _norm_label(obj.label) != lm_lbl:
+                        continue
+                    dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                    comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
+                    d_maha = dist / max(1e-6, comb_sigma)
+                    iou = _aabb_iou_3d(lm.xyz, lm.size, obj.xyz, obj.size)
+                    if (d_maha <= cfg.mahalanobis_thresh and dist <= cfg.max_match_dist_m) or (
+                        iou >= cfg.iou_thresh and dist <= cfg.max_match_dist_m * 1.5
+                    ):
+                        score = d_maha - iou
+                        candidates.append((score, li, oi))
 
         candidates.sort(key=lambda x: x[0])
         matched_lms: set = set()
@@ -580,78 +893,80 @@ class DeepSleepConsolidator:
                 "moved": True,
             }
 
-        # 2b. Geometry-only fallback: ONLY unique 1-to-1 unmatched same-label pair in same space
-        #     AND old position was observed empty.
-        rem_lms_by_lbl: Dict[str, List[int]] = {}
-        for li in unmatched_lms:
-            if li not in moved_lms:
-                rem_lms_by_lbl.setdefault(_norm_label(existing[li].label), []).append(li)
-        rem_objs_by_lbl: Dict[str, List[int]] = {}
-        for oi in unmatched_objs:
-            if oi not in moved_objs:
-                rem_objs_by_lbl.setdefault(_norm_label(ep.objects[oi].label), []).append(oi)
+        # 2b. Geometry-only fallback: ONLY when aligned, unique 1-to-1 unmatched same-label pair
+        #     in same space, AND old position was observed empty.
+        if not is_unaligned:
+            rem_lms_by_lbl: Dict[str, List[int]] = {}
+            for li in unmatched_lms:
+                if li not in moved_lms:
+                    rem_lms_by_lbl.setdefault(_norm_label(existing[li].label), []).append(li)
+            rem_objs_by_lbl: Dict[str, List[int]] = {}
+            for oi in unmatched_objs:
+                if oi not in moved_objs:
+                    rem_objs_by_lbl.setdefault(_norm_label(ep.objects[oi].label), []).append(oi)
 
-        for lbl, l_list in rem_lms_by_lbl.items():
-            o_list = rem_objs_by_lbl.get(lbl, [])
-            if len(l_list) == 1 and len(o_list) == 1:
-                li = l_list[0]
-                oi = o_list[0]
-                lm = existing[li]
-                obj = ep.objects[oi]
-                # If both have embeddings, they already failed the 0.75 threshold above.
-                if lm.visual_emb is not None and obj.visual_emb is not None:
-                    continue
-                dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                if dist >= cfg.moved_min_dist_m and self._is_position_observed(lm.xyz, ep):
-                    moved_lms.add(li)
-                    moved_objs.add(oi)
-                    old_xyz = lm.xyz.copy()
-                    lm.xyz = obj.xyz.copy()
-                    lm.sigma_m = max(cfg.sigma_min_m, float(obj.sigma_m))
-                    lm.moved_count += 1
-                    lm.visits_seen += 1
-                    lm.presence_alpha += 1.0
-                    lm.stability_beta += 1.0
-                    lm.last_seen_ts = ts
-                    lm.status = "moved"
-                    preserved_anomalies.append(
-                        {
-                            "kind": "MOVED_LANDMARK",
-                            "landmark_id": lm.landmark_id,
+            for lbl, l_list in rem_lms_by_lbl.items():
+                o_list = rem_objs_by_lbl.get(lbl, [])
+                if len(l_list) == 1 and len(o_list) == 1:
+                    li = l_list[0]
+                    oi = o_list[0]
+                    lm = existing[li]
+                    obj = ep.objects[oi]
+                    # If both have embeddings, they already failed the 0.75 threshold above.
+                    if lm.visual_emb is not None and obj.visual_emb is not None:
+                        continue
+                    dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                    if dist >= cfg.moved_min_dist_m and self._is_position_observed(lm.xyz, ep):
+                        moved_lms.add(li)
+                        moved_objs.add(oi)
+                        old_xyz = lm.xyz.copy()
+                        lm.xyz = obj.xyz.copy()
+                        lm.sigma_m = max(cfg.sigma_min_m, float(obj.sigma_m))
+                        lm.moved_count += 1
+                        lm.visits_seen += 1
+                        lm.presence_alpha += 1.0
+                        lm.stability_beta += 1.0
+                        lm.last_seen_ts = ts
+                        lm.status = "moved"
+                        preserved_anomalies.append(
+                            {
+                                "kind": "MOVED_LANDMARK",
+                                "landmark_id": lm.landmark_id,
+                                "label": lm.label,
+                                "from_xyz": [round(float(x), 4) for x in old_xyz],
+                                "to_xyz": [round(float(x), 4) for x in lm.xyz],
+                                "shift_m": round(dist, 4),
+                            }
+                        )
+                        updated_delta[lm.landmark_id] = {
                             "label": lm.label,
-                            "from_xyz": [round(float(x), 4) for x in old_xyz],
-                            "to_xyz": [round(float(x), 4) for x in lm.xyz],
-                            "shift_m": round(dist, 4),
+                            "xyz": [round(float(x), 4) for x in lm.xyz],
+                            "moved": True,
                         }
-                    )
-                    updated_delta[lm.landmark_id] = {
-                        "label": lm.label,
-                        "xyz": [round(float(x), 4) for x in lm.xyz],
-                        "moved": True,
-                    }
 
         matched_lms |= moved_lms
         matched_objs |= moved_objs
 
-        # 3. Remaining unmatched existing landmarks -> 3-tier visibility check
-        for li, lm in enumerate(existing):
-            if li in matched_lms:
-                continue
-            if self._is_position_observed(lm.xyz, ep):
-                lm.visits_absent += 1
-                lm.presence_beta += 1.0
-                if lm.visits_seen >= cfg.static_min_visits or lm.permanence in ("static_landmark", "movable"):
-                    lm.status = "missing"
-                    preserved_anomalies.append(
-                        {
-                            "kind": "MISSING_LANDMARK",
-                            "landmark_id": lm.landmark_id,
-                            "label": lm.label,
-                            "xyz": [round(float(x), 4) for x in lm.xyz],
-                            "visits_seen": int(lm.visits_seen),
-                            "visits_absent": int(lm.visits_absent),
-                        }
-                    )
+        # 3. Remaining unmatched existing landmarks -> 3-tier visibility check (only when aligned)
+        if not is_unaligned:
+            for li, lm in enumerate(existing):
+                if li in matched_lms:
+                    continue
+                if self._is_position_observed(lm.xyz, ep):
+                    lm.visits_absent += 1
+                    lm.presence_beta += 1.0
+                    if lm.visits_seen >= cfg.static_min_visits or lm.permanence in ("static_landmark", "movable"):
+                        lm.status = "missing"
+                        preserved_anomalies.append(
+                            {
+                                "kind": "MISSING_LANDMARK",
+                                "landmark_id": lm.landmark_id,
+                                "label": lm.label,
+                                "xyz": [round(float(x), 4) for x in lm.xyz],
+                                "visits_seen": int(lm.visits_seen),
+                                "visits_absent": int(lm.visits_absent),
+                            }
+                        )
 
         # 4. Remaining unmatched incoming objects -> create new landmarks
         created_lms: List[ConsolidatedLandmark] = []
@@ -691,7 +1006,7 @@ class DeepSleepConsolidator:
                 "xyz": [round(float(x), 4) for x in new_lm.xyz],
                 "sigma_m": round(float(new_lm.sigma_m), 5),
             }
-            if prior_episodes >= 1:
+            if prior_episodes >= 1 and not is_unaligned:
                 preserved_anomalies.append(
                     {
                         "kind": "NEW_LANDMARK",
@@ -770,6 +1085,7 @@ class DeepSleepConsolidator:
             sigma_after_mean_m=sigma_after,
             permanence_counts=perm_counts,
             world_commits_recorded=world_commits,
+            alignment=align_info,
         )
 
         self.conn.execute(
@@ -825,6 +1141,7 @@ class DeepSleepConsolidator:
             sigma_after_mean_m=last_report.sigma_after_mean_m,
             permanence_counts=last_report.permanence_counts,
             world_commits_recorded=total_commits,
+            alignment=last_report.alignment,
         )
 
 
@@ -833,6 +1150,7 @@ __all__ = [
     "EpisodeObject",
     "EpisodeData",
     "ConsolidatedLandmark",
+    "AlignmentInfo",
     "SleepReport",
     "DeepSleepConsolidator",
 ]

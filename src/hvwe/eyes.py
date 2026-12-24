@@ -277,6 +277,28 @@ def extract_depth_and_focal(
     return arr, focal
 
 
+def depth_focal_scale_factor(
+    external_focal_px: Optional[float],
+    depth_focal_px: Optional[float],
+    bounds: Tuple[float, float] = (0.5, 2.0),
+) -> float:
+    """Scale factor to align focal-dependent metric depth (e.g. DepthPro) to known external focal length.
+
+    DepthPro predicts metric depth proportional to its estimated focal length (`f_pred / W`).
+    When calibrated external intrinsics (`f_ext`) are available, multiplying raw depth by
+    `f_ext / f_pred` removes systematic focal-mismatch depth inflation.
+    """
+    f_ext = _to_optional_float(external_focal_px)
+    f_dep = _to_optional_float(depth_focal_px)
+    if f_ext is None or f_dep is None or f_dep <= 1e-6:
+        return 1.0
+    ratio = float(f_ext) / float(f_dep)
+    lo, hi = float(bounds[0]), float(bounds[1])
+    if not (math.isfinite(ratio) and lo <= ratio <= hi):
+        return 1.0
+    return ratio
+
+
 def parse_eyes_runner_args(
     argv: Optional[Sequence[str]] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -314,6 +336,7 @@ __all__ = [
     "resolve_focal_length_px",
     "parse_eyes_runner_args",
     "extract_depth_and_focal",
+    "depth_focal_scale_factor",
     "PoseTrack",
     "CameraIntrinsics",
     "load_poses",

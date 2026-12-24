@@ -67,6 +67,75 @@ def height_above(X: np.ndarray, floor: dict) -> float:
     return float(floor["n"] @ np.asarray(X, dtype=np.float64) - floor["d"])
 
 
+def fit_floor_6dof(
+    pts_cam: np.ndarray,
+    R_c2w: np.ndarray,
+    t_c2w: np.ndarray,
+    max_near_z: float = 6.0,
+    near_percentile: float = 40.0,
+    height_bounds: Tuple[float, float] = (0.35, 3.00),
+) -> Optional[dict]:
+    """Gravity-aligned floor plane fit in a 6-DoF world frame (+Y up).
+
+    Transforms camera-frame floor points into world coordinates using (R_c2w, t_c2w),
+    estimates robust `floor_y_world` via near-range MAD-filtered median, and returns
+    a camera-frame floor dict exact in that world frame:
+      n_cam = R_c2w.T @ [0, 1, 0],  cam_h = t_c2w[1] - floor_y_world,  d = -cam_h.
+    """
+    pts = np.asarray(pts_cam, dtype=np.float64).reshape(-1, 3)
+    R = np.asarray(R_c2w, dtype=np.float64).reshape(3, 3)
+    t = np.asarray(t_c2w, dtype=np.float64).reshape(3)
+    if len(pts) < 12:
+        return None
+    ok = np.all(np.isfinite(pts), axis=1) & (pts[:, 2] > 0.25)
+    pts = pts[ok]
+    if len(pts) < 12:
+        return None
+
+    near_mask = pts[:, 2] <= float(max_near_z)
+    if int(near_mask.sum()) >= 12:
+        pts_use = pts[near_mask]
+    else:
+        pts_use = pts
+
+    z_cut = float(np.percentile(pts_use[:, 2], float(np.clip(near_percentile, 15.0, 100.0))))
+    sub = pts_use[pts_use[:, 2] <= z_cut]
+    if len(sub) >= 12:
+        pts_use = sub
+
+    pts_w = pts_use @ R.T + t[None, :]
+    ys = pts_w[:, 1]
+    med_y = float(np.median(ys))
+    mad = float(np.median(np.abs(ys - med_y)))
+    if mad > 1e-4:
+        inl = np.abs(ys - med_y) <= max(0.08, 2.5 * 1.4826 * mad)
+    else:
+        inl = np.ones(len(ys), dtype=bool)
+    if int(inl.sum()) < 8:
+        return None
+
+    floor_y_world = float(np.median(ys[inl]))
+    cam_h = float(t[1]) - floor_y_world
+    lo, hi = float(height_bounds[0]), float(height_bounds[1])
+    if not (lo <= cam_h <= hi):
+        return None
+
+    n_cam = R.T @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    n_norm = float(np.linalg.norm(n_cam))
+    if n_norm < 1e-9:
+        return None
+    n_cam = n_cam / n_norm
+    d_cam = -cam_h
+    return {
+        "n": n_cam,
+        "d": d_cam,
+        "cam_h": cam_h,
+        "floor_y_world": floor_y_world,
+        "pitch_deg": float(np.degrees(np.arctan2(n_cam[2], n_cam[1]))),
+        "inliers": float(inl.sum()) / float(len(ys)),
+    }
+
+
 def is_object_on_floor(
     floor_dist: Optional[float],
     depth_dist: float,
