@@ -1,14 +1,17 @@
 """Public entrypoints for HVWE v0.3.0 Unified 3D Eyes."""
 from __future__ import annotations
 
+import argparse
 import ast
 import math
 import os
 import runpy
-from typing import Any, Callable, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .geometry_mode import GeometryMode, resolve_geometry_mode
+from .pose_io import CameraIntrinsics, PoseTrack, load_poses
 from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 
 DEFAULT_DEPTH_ID: str = "apple/DepthPro-hf"
@@ -143,10 +146,12 @@ def resolve_focal_length_px(
     depth_focal_px: Optional[float] = None,
     vp_focal_px: Optional[float] = None,
     people_focal_px: Optional[float] = None,
+    external_focal_px: Optional[float] = None,
 ) -> Tuple[float, str]:
-    """Resolve camera focal length (px) and source label with DepthPro priority.
+    """Resolve camera focal length (px) and source label.
 
     Priority:
+      0. External calibrated focal length (`external_focal_px`, e.g. from pose intrinsics).
       1. Native metric-depth focal length (`depth_focal_px`, e.g. DepthPro), clamped to FOV bounds.
          Never overwritten by noisy vanishing points, 'fov clamped', or people self-calibration.
       2. Vanishing-point focal length (`vp_focal_px`) when in [0.55, 1.85] * max(W, H).
@@ -154,6 +159,14 @@ def resolve_focal_length_px(
       4. Default FOV focal length (`default_focal_px`), marked 'fov clamped' if `vp_focal_px`
          was out of bounds and no people focal length was used.
     """
+    if external_focal_px is not None:
+        try:
+            f_ext = float(external_focal_px)
+        except (TypeError, ValueError):
+            f_ext = float("nan")
+        if math.isfinite(f_ext) and f_ext > 0.0:
+            return f_ext, "external"
+
     f_dp = clamp_focal_length_px(depth_focal_px, width, height)
     if f_dp is not None:
         return f_dp, "depth_pro"
@@ -257,6 +270,30 @@ def extract_depth_and_focal(
     return arr, focal
 
 
+def parse_eyes_runner_args(
+    argv: Optional[Sequence[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], str]:
+    """Parse `--poses` and `--geometry-mode` CLI flags with env var fallbacks."""
+    env_map = os.environ if env is None else env
+    default_poses = env_map.get("HVWE_POSES_PATH") or None
+    default_mode = str(env_map.get("HVWE_GEOMETRY_MODE") or "auto").strip().lower()
+    if default_mode not in ("auto", "spatial_3d", "semantic_2d"):
+        default_mode = "auto"
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--poses", dest="poses", default=default_poses)
+    parser.add_argument(
+        "--geometry-mode",
+        dest="geometry_mode",
+        choices=("auto", "spatial_3d", "semantic_2d"),
+        default=default_mode,
+    )
+    ns, _ = parser.parse_known_args(list(argv) if argv is not None else None)
+    poses_val = str(ns.poses).strip() if ns.poses else None
+    return poses_val, str(ns.geometry_mode)
+
+
 __all__ = [
     "DEFAULT_DEPTH_ID",
     "DEFAULT_ZMAX_M",
@@ -268,7 +305,13 @@ __all__ = [
     "resolve_depth_model_id",
     "clamp_focal_length_px",
     "resolve_focal_length_px",
+    "parse_eyes_runner_args",
     "extract_depth_and_focal",
+    "PoseTrack",
+    "CameraIntrinsics",
+    "load_poses",
+    "GeometryMode",
+    "resolve_geometry_mode",
     "UnifiedEyes",
     "UnifiedEyesConfig",
     "FramePacket",
@@ -291,6 +334,8 @@ def run_video(
     out_dir="/content/drive/MyDrive/hvwe_vsibench",
     db_path=None,
     config: Optional[UnifiedEyesConfig] = None,
+    poses_path: Optional[str] = None,
+    geometry_mode: str = "auto",
 ):
     """Run HVWE v0.3.0 Unified 3D Eyes on a video file (GPU models in Colab/vision env)."""
     env_backup = os.environ.copy()
@@ -314,6 +359,9 @@ def run_video(
             os.environ["HVWE_E3_PLAUS_MIN"] = str(config.plausibility_min)
         if db_path:
             os.environ["HVWE_DB_PATH"] = str(db_path)
+        if poses_path:
+            os.environ["HVWE_POSES_PATH"] = str(poses_path)
+        os.environ["HVWE_GEOMETRY_MODE"] = str(geometry_mode)
         for key, val in (
             ("HVWE_E3_CLASSES", classes),
             ("HVWE_E3_OUT_CLASSES", out_classes),

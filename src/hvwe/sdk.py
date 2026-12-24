@@ -17,6 +17,8 @@ from .mental_workspace import MentalWorkspace
 from .callosum import CallosumBus, P0_AUTONOMOUS, P1_INTERRUPT, P2_MANDATORY, P3_DESIRABLE
 from .property_memory import PropertyMemory
 from .world_history import WorldDBConfig, WorldHistory
+from .geometry_mode import GeometryMode
+from .deep_sleep import DeepSleepConsolidator, EpisodeData
 
 import logging as _logging
 _log = _logging.getLogger(__name__)
@@ -27,16 +29,27 @@ class RightHemisphere:
     Принимает стандартизированные SensoryPulse от любых подключаемых адаптеров (зрение, слух, текст).
     """
     def __init__(self, memory_path: str = ":memory:", vector_dim: int = 512,
-                 dt: float = 0.05, horizon_steps: int = 5, lightweight: bool = False):
+                 dt: float = 0.05, horizon_steps: int = 5, lightweight: bool = False,
+                 geometry_mode: Union[str, GeometryMode] = "spatial_3d"):
         self.dt = dt
         self.vector_dim = vector_dim
         self.lightweight = bool(lightweight)
+        self.geometry_mode = (
+            geometry_mode
+            if isinstance(geometry_mode, GeometryMode)
+            else GeometryMode(str(geometry_mode).strip().lower())
+        )
         self.db_config = WorldDBConfig()
         self.property_memory = PropertyMemory(
             db_path=memory_path,
             auto_commit=self.db_config.auto_commit_properties,
         )
         self.world_history = WorldHistory(self.property_memory.conn, config=self.db_config)
+        self.deep_sleep = DeepSleepConsolidator(
+            self.world_history.conn,
+            property_memory=self.property_memory,
+            world_history=self.world_history,
+        )
         self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
         self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
         self.ctrl = CognitiveController(
@@ -457,7 +470,11 @@ class RightHemisphere:
             else:
                 sp = item
 
-            w_coords, cov_xyz = sp.to_world_coords_and_cov(ego_pos=me.coords, ego_yaw_rad=ego_yaw_rad)
+            if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+                w_coords = np.asarray(sp.coords, dtype=np.float32).reshape(3)
+                cov_xyz = np.eye(3, dtype=np.float32) * 0.01
+            else:
+                w_coords, cov_xyz = sp.to_world_coords_and_cov(ego_pos=me.coords, ego_yaw_rad=ego_yaw_rad)
             eff_sigma = float(np.sqrt(np.trace(cov_xyz) / 3.0))
             if sp.essence_vector is not None and len(sp.essence_vector) == self.vector_dim:
                 ess = np.asarray(sp.essence_vector, dtype=np.float32)
@@ -700,6 +717,31 @@ class RightHemisphere:
             cortical_routing = {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
             self.last_decision = {"mode": "LIGHTWEIGHT", "action": "OBSERVE", "threat_level": 0.0}
             self.last_forecast = None
+        elif self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            self._last_surprises = loop_res.get("surprises", {})
+            act_ids = [i for i in self.core.instances if i != self.self_id and self.core.instances[i].vis_state != 3]
+            dyn_events, causal_events, social_rels, world_ev = [], [], [], []
+            nf_res = self.neural_field.step_from_core(self.core, self.observed_labels, self.self_id, dt=self.dt)
+            _cort_items = []
+            for _ciid in list(visible_iids)[:12]:
+                _cinst = self.core.instances.get(_ciid)
+                if _cinst is None:
+                    continue
+                _clbl = self.observed_labels.get(_ciid, f"bp_{_cinst.blueprint_id}")
+                self.cortical_memory.update_behavioral_vec(
+                    _clbl, mass=float(_cinst.mass), speed=0.0,
+                    is_agent=bool(_cinst.is_agent), static_ticks=st_ticks.get(_ciid, 0),
+                    props=_cinst.props,
+                )
+                _cort_items.append({
+                    "iid": _ciid, "bp_id": _cinst.blueprint_id, "label": _clbl,
+                    "v64": self.cortical_memory.build_hybrid_64(_clbl, _cinst.essence),
+                    "coords": _cinst.coords, "is_agent": bool(_cinst.is_agent),
+                    "surprise": float(self._last_surprises.get(_ciid, 0.0)), "innate": 0.0, "hazard_flag": False,
+                })
+            cortical_routing = self.cortical_memory.route_focus(_cort_items) if _cort_items else {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
+            self.last_decision = {"mode": "SEMANTIC_2D", "action": "OBSERVE", "threat_level": 0.0}
+            self.last_forecast = None
         else:
             act_ids, dyn_events, causal_events, social_rels, world_ev, nf_res, cortical_routing = (
                 self._run_heavy_step_pipeline(visible_iids, stage2_iids, loop_res, st_ticks)
@@ -757,6 +799,8 @@ class RightHemisphere:
         scale_m: Union[float, str, None] = None,
     ) -> dict:
         """Загружает реальный 3D scene_graph.json в MentalWorkspace с автопробросом PropertyMemory и physics_map."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.load_scene_graph is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         meta = ws.load_scene_graph(
@@ -787,6 +831,8 @@ class RightHemisphere:
         notify_cortex: bool = False,
     ) -> dict:
         """Мысленный проход от start_xyz до goal_xyz по реальной 3D-сцене (работает и в lightweight=True без torch)."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.imagine_route is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
@@ -825,6 +871,8 @@ class RightHemisphere:
         notify_cortex: bool = False,
     ) -> dict:
         """Мысленный перенос 3D-объекта [dx, dy, dz] от start_xyz до goal_xyz по реальной 3D-сцене (без torch)."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.imagine_carry is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
@@ -854,7 +902,7 @@ class RightHemisphere:
 
 
 
-    def sleep_consolidate(self, cloud_ask_fn=None, strategist=None) -> dict:
+    def sleep_consolidate(self, cloud_ask_fn=None, strategist=None, episodes=None) -> dict:
         replay_stats = self.ctrl.foresight.hippocampal_replay(law_db=self.loop.laws, dt=self.dt)
         pruned = self.ctrl.predictor.prune_noise(current_tick=self.tick) + self.neural_field.prune_synaptic_noise()
         purged = self.ctrl.space.gc_lost_instances(current_tick=self.tick, ttl_ticks=50)
@@ -896,9 +944,16 @@ class RightHemisphere:
             max_commits_per_scene=self.db_config.max_commits_per_scene,
         )
         self.property_memory.prune_stale(ttl_sec=self.db_config.unconfirmed_ttl_sec)
+        deep_sleep_res = None
+        if episodes is not None:
+            if isinstance(episodes, EpisodeData):
+                deep_sleep_res = self.deep_sleep.consolidate_episode(episodes).to_dict()
+            else:
+                deep_sleep_res = self.deep_sleep.consolidate_episodes(list(episodes)).to_dict()
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
-                "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed, "cortical_batch_reviewed": cortical_batch_reviewed}
+                "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed,
+                "cortical_batch_reviewed": cortical_batch_reviewed, "deep_sleep": deep_sleep_res}
 
 
 

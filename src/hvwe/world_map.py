@@ -396,6 +396,7 @@ class StructuralMap:
         l_free: float = 0.35,
         l_min: float = -3.0,
         l_max: float = 5.0,
+        ground_y: float = 0.0,
     ) -> None:
         self.voxel_size = max(0.05, float(voxel_size_m))
         self.min_hits = max(1, int(min_hits))
@@ -405,6 +406,7 @@ class StructuralMap:
         self.l_free = float(l_free)
         self.l_min = float(l_min)
         self.l_max = float(l_max)
+        self.ground_y = float(ground_y)
 
         self.cells: Dict[Tuple[int, int, int], float] = {}
         self.hits: Dict[Tuple[int, int, int], int] = {}
@@ -416,7 +418,7 @@ class StructuralMap:
         return np.rint(np.asarray(pts, dtype=np.float64) / self.voxel_size).astype(np.int32)
 
     @staticmethod
-    def _infer_surface_kind(y_world: float, raw_label: Optional[str]) -> str:
+    def _infer_surface_kind(y_world: float, raw_label: Optional[str], ground_y: float = 0.0) -> str:
         if raw_label:
             lb = str(raw_label).strip().lower()
             if lb in ("floor", "ground", "road", "sidewalk", "stairs"):
@@ -425,9 +427,10 @@ class StructuralMap:
                 return "ceiling"
             if lb in ("wall", "door", "window", "structure"):
                 return "wall"
-        if y_world <= 0.22:
+        y_rel = float(y_world) - float(ground_y)
+        if y_rel <= 0.22:
             return "floor"
-        if y_world >= 2.30:
+        if y_rel >= 2.30:
             return "ceiling"
         return "wall"
 
@@ -468,7 +471,7 @@ class StructuralMap:
         ray_targets: List[np.ndarray] = []
         for idx, (key_arr, p, raw_lbl) in enumerate(zip(q_pts, pts, labels_list)):
             key = (int(key_arr[0]), int(key_arr[1]), int(key_arr[2]))
-            surf = self._infer_surface_kind(float(p[1]), raw_lbl)
+            surf = self._infer_surface_kind(float(p[1]), raw_lbl, ground_y=self.ground_y)
             if key not in frame_occ:
                 frame_occ[key] = surf
                 ray_targets.append(p)
@@ -502,7 +505,8 @@ class StructuralMap:
                     if rk not in frame_occ:
                         frame_free.add(rk)
                         yw = rk[1] * vs
-                        if 0.15 <= yw <= 2.20:
+                        y_rel = yw - self.ground_y
+                        if 0.15 <= y_rel <= 2.20:
                             frame_free_xz.add((rk[0], rk[2]))
 
             for rk in frame_free:
@@ -516,7 +520,7 @@ class StructuralMap:
     def voxel_surface(self, key: Tuple[int, int, int]) -> str:
         votes = self.surface_votes.get(key)
         if not votes:
-            return self._infer_surface_kind(key[1] * self.voxel_size, None)
+            return self._infer_surface_kind(key[1] * self.voxel_size, None, ground_y=self.ground_y)
         return max(votes.items(), key=lambda kv: kv[1])[0]
 
     def _confirmed_keys(self, surface: Optional[str] = None) -> List[Tuple[int, int, int]]:
@@ -568,8 +572,8 @@ class StructuralMap:
         """World (x, z) centres of confirmed walkable free space (excluding occupied wall columns)."""
         wall_xz = set()
         for k in self._confirmed_keys(surface="wall"):
-            yw = k[1] * self.voxel_size
-            if 0.20 <= yw <= 2.10:
+            y_rel = k[1] * self.voxel_size - self.ground_y
+            if 0.20 <= y_rel <= 2.10:
                 wall_xz.add((k[0], k[2]))
         floor_xz = {(k[0], k[2]) for k in self._confirmed_keys(surface="floor")}
         free_xz = {

@@ -85,8 +85,11 @@ from hvwe.eyes import (
     clamp_focal_length_px,
     extract_depth_and_focal,
     is_metric_depth_model,
+    load_poses,
+    parse_eyes_runner_args,
     resolve_depth_model_id,
     resolve_focal_length_px,
+    resolve_geometry_mode,
     should_use_known_scale,
 )
 from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
@@ -280,15 +283,20 @@ def floor_pixels(fmask, boxes, n=600, seed=0):
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 CX, CY = W / 2.0, H / 2.0
 _F_DEFAULT = F_PX
+_POSES_PATH, _REQ_GEOM_MODE = parse_eyes_runner_args()
+EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=0.0) if _POSES_PATH else None
+_EXT_INTR0 = EXT_POSES.intrinsics_for_frame(0, target_w=W, target_h=H) if EXT_POSES is not None else None
+EXT_F_PX = float(_EXT_INTR0.fx) if _EXT_INTR0 is not None else None
 GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': []}
 g0 = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY)
 g0_eq = _CLAHE.apply(g0)
 D0, F_DEPTH0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB), return_focal=True)
 F_PX, GEO['f_src'] = resolve_focal_length_px(
-    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0
+    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, external_focal_px=EXT_F_PX
 )
-if GEO['f_src'] == 'depth_pro':
-    GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
+if GEO['f_src'] in ('external', 'depth_pro'):
+    if F_DEPTH0 is not None:
+        GEO['f_depth_pro'] = round(float(F_DEPTH0), 1)
     KK = (F_PX, W / 2.0, H / 2.0)
 segs0 = floor_segments(g0, m0['floor'])
 MAX_ROLL = float(E('HVWE_MAX_ROLL', '12.0'))
@@ -341,11 +349,11 @@ ok, first = cap.read()
 UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
 GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
 F_PX, GEO['f_src'] = resolve_focal_length_px(
-    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, vp_focal_px=f_vp
+    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, external_focal_px=EXT_F_PX
 )
 cal = calibrate_from_people(
     feet_s, head_s, CX, CY, W, H,
-    f_fixed=(F_PX if GEO['f_src'] in ('depth_pro', 'vanishing points') else None),
+    f_fixed=(F_PX if GEO['f_src'] in ('external', 'depth_pro', 'vanishing points') else None),
     f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'],
 )
 GEO['people_samples'] = len(feet_s)
@@ -353,7 +361,7 @@ if cal is not None:
     GEO['pitch_people'] = cal[0]
     F_PX, GEO['f_src'] = resolve_focal_length_px(
         default_focal_px=_F_DEFAULT, width=W, height=H,
-        depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, people_focal_px=cal[1],
+        depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, people_focal_px=cal[1], external_focal_px=EXT_F_PX,
     )
     UP0, GEO['up_src'] = up_from_pitch_roll(cal[0]), f'people self-calibration ({len(feet_s)} samples)'
 KK = (F_PX, W / 2.0, H / 2.0)
@@ -385,6 +393,14 @@ H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX
 GEO['h_src'] = 'mono depth of floor'
 if H_CAM is None or not (_h_bounds[0] <= H_CAM <= _h_bounds[1]):
     H_CAM, GEO['h_src'] = CFG['h_default'], 'default'; GEO['fallback'].append('height')
+if EXT_POSES is not None and EXT_POSES.poses and abs(float(EXT_POSES.poses[0].t_c2w[1])) < 0.25:
+    EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=H_CAM)
+GEOM_MODE = resolve_geometry_mode(
+    _REQ_GEOM_MODE,
+    has_poses=(EXT_POSES is not None and bool(EXT_POSES.poses)),
+    has_depth=True,
+    cam_motion_ok=True,
+)
 
 
 pr0 = pitch_roll(RC0)
@@ -460,7 +476,7 @@ stab = unified.stabilizer
 unified.fov_half_tan = (W / 2.0) / F_PX
 stab.fov_half_tan = (W / 2.0) / F_PX
 DB_WORLD = E('HVWE_DB_PATH', os.path.join(E('HVWE_OUT', '/content/drive/MyDrive/hvwe_vsibench'), 'hvwe_world.db'))
-hemisphere = RightHemisphere(memory_path=DB_WORLD, vector_dim=512, dt=1.0 / max(1.0, float(CFG.get('fps', E('HVWE_E3_FPS', '5.0')))))
+hemisphere = RightHemisphere(memory_path=DB_WORLD, vector_dim=512, dt=1.0 / max(1.0, float(CFG.get('fps', E('HVWE_E3_FPS', '5.0')))), geometry_mode=GEOM_MODE)
 _topo_win_ess = collections.deque(maxlen=10)
 if hasattr(hemisphere, 'hippocampus'):
     _sdb = hemisphere.hippocampus.db
@@ -632,9 +648,25 @@ try:
                 if lay.mean() < 255 * 0.05:
                     lay = None
                 _cam_pose_override = None
-                if FIXED:
+                _ext_is_6dof = False
+                if EXT_POSES is not None:
+                    _f_intr = EXT_POSES.intrinsics_for_frame(n_frames - 1, target_w=W, target_h=H)
+                    if _f_intr is not None:
+                        FT = float(_f_intr.fx)
+                        unified.fov_half_tan = (W / 2.0) / FT
+                        stab.fov_half_tan = (W / 2.0) / FT
+                    _ext_pose = EXT_POSES.pose_for_frame(n_frames - 1, fallback_t=t)
+                    if _ext_pose is not None:
+                        if EXT_POSES.pose_mode == 'pose_6dof':
+                            _cam_pose_override = (_ext_pose.R_c2w, _ext_pose.t_c2w)
+                            _ext_is_6dof = True
+                        else:
+                            # rotation_3dof (raw IMU): keep gravity-aligned rotation while VO estimates translation
+                            _cam_pose_override = (_ext_pose.R_c2w, None)
+                elif FIXED:
                     RC, FT = cam.step(_CLAHE.apply(gray), lay)
                     _cam_pose_override = (yaw2(RC), np.array([0.0, 0.0, H_CAM], dtype=np.float64))
+                    _ext_is_6dof = True
                     unified.fov_half_tan = (W / 2.0) / FT
                     stab.fov_half_tan = (W / 2.0) / FT
                 timing['camera'] += time.time() - a; a = time.time()
@@ -661,9 +693,12 @@ try:
                         _h_lo, _h_hi = EYES_CFG.cam_height_bounds
                         if _h_lo <= floor['cam_h'] <= _h_hi:
                             unified.cam_h = float(np.clip(0.85 * unified.cam_h + 0.15 * float(floor['cam_h']), _h_lo, _h_hi))
-                    bg = bgf.step(rgb, D, [tuple(b) for b in ab], FT)
-                    if bg is not None and len(fpts) >= 12:
-                        bg = tuple(bg[:8]) + (fpts,)
+                    if not _ext_is_6dof:
+                        bg = bgf.step(rgb, D, [tuple(b) for b in ab], FT)
+                        if bg is not None and len(fpts) >= 12:
+                            bg = tuple(bg[:8]) + (fpts,)
+                    else:
+                        bg = None
                 else:
                     bg, fl = None, True
                 pulses, dets_3d, po_map, raw_now = [], [], {}, {}

@@ -95,7 +95,7 @@ class FramePacket:
     surface_points_cam: Optional[np.ndarray] = None
     surface_labels: Optional[Sequence[Optional[str]]] = None
     bg_flow: Optional[tuple] = None
-    camera_pose_world: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    camera_pose_world: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
     is_blur: bool = False
 
 
@@ -313,32 +313,107 @@ class UnifiedEyes:
         if packet.camera_pose_world is not None:
             R_in, T_in = packet.camera_pose_world
             R_arr = np.asarray(R_in, dtype=np.float64)
-            T_arr = np.asarray(T_in, dtype=np.float64).reshape(-1)
-            if R_arr.shape == (3, 3) and T_arr.size >= 3:
-                self.cam_R3 = R_arr.copy()
-                self.cam_T3 = T_arr[:3].copy()
-                # Extract XZ yaw matrix (camera x,z -> world x,z)
+            if T_in is not None:
+                T_arr = np.asarray(T_in, dtype=np.float64).reshape(-1)
+                if R_arr.shape == (3, 3) and T_arr.size >= 3:
+                    self.cam_R3 = R_arr.copy()
+                    self.cam_T3 = T_arr[:3].copy()
+                    # Extract XZ yaw matrix (camera x,z -> world x,z)
+                    fw = R_arr @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    n = math.hypot(float(fw[0]), float(fw[2])) or 1.0
+                    fx, fz = float(fw[0]) / n, float(fw[2]) / n
+                    self.cam_R = np.array([[fz, fx], [-fx, fz]], dtype=np.float64)
+                    self.cam_T = np.array([float(T_arr[0]), float(T_arr[2])], dtype=np.float64)
+                    self.cam_h = float(T_arr[1])
+                elif R_arr.shape == (2, 2) and T_arr.size >= 2:
+                    self.cam_R3 = None
+                    self.cam_T3 = None
+                    self.cam_R = R_arr.copy()
+                    self.cam_T = T_arr[:2].copy()
+                    if T_arr.size >= 3:
+                        self.cam_h = float(T_arr[2])
+                self.stabilizer.pose_input = (self.cam_R.copy(), self.cam_T.copy())
+                if packet.bg_flow is not None:
+                    self.stabilizer.process([], packet.timestamp, bg=packet.bg_flow)
+                if self._t_prev is not None and dt > 1e-3:
+                    cur_vel = (self.cam_T - prev_T) / max(dt, 0.05)
+                    accel_jump = float(np.linalg.norm(cur_vel - self._prev_cam_vel)) * dt
+                    self._cam_jitter_m = 0.75 * self._cam_jitter_m + 0.25 * min(accel_jump, 1.5)
+                    self._prev_cam_vel = cur_vel
+                return
+
+            # Rotation-only 3-DoF override (e.g. raw IMU): keep VO translation from bg_flow
+            if R_arr.shape == (3, 3):
                 fw = R_arr @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
                 n = math.hypot(float(fw[0]), float(fw[2])) or 1.0
                 fx, fz = float(fw[0]) / n, float(fw[2]) / n
-                self.cam_R = np.array([[fz, fx], [-fx, fz]], dtype=np.float64)
-                self.cam_T = np.array([float(T_arr[0]), float(T_arr[2])], dtype=np.float64)
-                self.cam_h = float(T_arr[1])
-            elif R_arr.shape == (2, 2) and T_arr.size >= 2:
+                imu_R2 = np.array([[fz, fx], [-fx, fz]], dtype=np.float64)
+            elif R_arr.shape == (2, 2):
+                imu_R2 = R_arr.copy()
+            else:
+                imu_R2 = self.cam_R.copy()
+
+            self.stabilizer.pose_input = None
+            if packet.bg_flow is not None:
+                anchor_pulses = []
+                for tr in self.tracks.values():
+                    if not tr.confirmed or not tr.is_static or not tr.in_view:
+                        continue
+                    c_pos = self.world_to_cam(tr.kf.pos)
+                    if c_pos[2] <= 0.3:
+                        continue
+                    anchor_pulses.append(
+                        SensoryPulse(
+                            source_type_id=4,
+                            external_ref=tr.obj_id,
+                            timestamp=float(packet.timestamp),
+                            coords=c_pos.astype(np.float32),
+                            confidence=float(tr.confidence_ema),
+                            frame_id="ego",
+                            half_extents=tr.half_extents.astype(np.float32),
+                            name=tr.label,
+                        )
+                    )
+                self.stabilizer.process(anchor_pulses, packet.timestamp, bg=packet.bg_flow)
+                prop_T = self.stabilizer.T.copy()
+                step_dist = float(np.linalg.norm(prop_T - prev_T))
+                dt_eff = max(0.05, float(dt))
+                max_trans = max(0.80, float(self.cfg.max_cam_speed_mps) * dt_eff)
+                if self._t_prev is not None and step_dist > max_trans:
+                    self._last_pose_jump_rejected = True
+                    self.stats["pose_jumps_rejected"] += 1
+                    self.stabilizer.T = prev_T.copy()
+                    self.stabilizer.map.v *= 0.25
+                    self.stabilizer.last_trel *= 0.25
+                    self.cam_T = prev_T
+                    self._cam_jitter_m = min(1.5, max(self._cam_jitter_m, 0.45))
+                else:
+                    self.cam_T = prop_T
+                    if self._t_prev is not None:
+                        cur_vel = (self.cam_T - prev_T) / dt_eff
+                        accel_jump = float(np.linalg.norm(cur_vel - self._prev_cam_vel)) * dt_eff
+                        self._cam_jitter_m = 0.75 * self._cam_jitter_m + 0.25 * min(accel_jump, 1.5)
+                        self._prev_cam_vel = cur_vel
+                    h_lo, h_hi = float(self.cfg.cam_height_bounds[0]), float(self.cfg.cam_height_bounds[1])
+                    h_raw = None
+                    if self.stabilizer.map.H_now is not None and h_lo <= self.stabilizer.map.H_now <= h_hi:
+                        h_raw = float(self.stabilizer.map.H_now)
+                    elif self.stabilizer.map.H0 is not None and h_lo <= self.stabilizer.map.H0 <= h_hi:
+                        h_raw = float(self.stabilizer.map.H0)
+                    if h_raw is not None:
+                        self.cam_h = float(np.clip(0.85 * self.cam_h + 0.15 * h_raw, h_lo, h_hi))
+
+            self.cam_R = imu_R2
+            self.stabilizer.R = imu_R2.copy()
+            if R_arr.shape == (3, 3):
+                self.cam_R3 = R_arr.copy()
+                self.cam_T3 = np.array(
+                    [float(self.cam_T[0]), float(self.cam_h), float(self.cam_T[1])],
+                    dtype=np.float64,
+                )
+            else:
                 self.cam_R3 = None
                 self.cam_T3 = None
-                self.cam_R = R_arr.copy()
-                self.cam_T = T_arr[:2].copy()
-                if T_arr.size >= 3:
-                    self.cam_h = float(T_arr[2])
-            self.stabilizer.pose_input = (self.cam_R.copy(), self.cam_T.copy())
-            if packet.bg_flow is not None:
-                self.stabilizer.process([], packet.timestamp, bg=packet.bg_flow)
-            if self._t_prev is not None and dt > 1e-3:
-                cur_vel = (self.cam_T - prev_T) / max(dt, 0.05)
-                accel_jump = float(np.linalg.norm(cur_vel - self._prev_cam_vel)) * dt
-                self._cam_jitter_m = 0.75 * self._cam_jitter_m + 0.25 * min(accel_jump, 1.5)
-                self._prev_cam_vel = cur_vel
             return
 
         self.cam_R3 = None
