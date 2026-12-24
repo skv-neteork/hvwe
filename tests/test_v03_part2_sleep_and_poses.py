@@ -818,7 +818,7 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
     # Visit 2 (t = 900s / 15 min):
     # - workbench, shelf, compressor seen with noise -> fused & promoted to static_landmark
     # - toolbox moved by +2.0m -> MOVED_LANDMARK & classified movable
-    # - cardboard_box absent inside observed_bounds -> transient & pruned
+    # - cardboard_box absent inside observed_bounds (1st absence) -> survives until 2nd absence (prune_transient_min_absent=2)
     # - bicycle appears -> NEW_LANDMARK
     toolbox_new = true_pos["toolbox"] + np.array([2.0, 0.0, 0.0])
     ep2 = EpisodeData(
@@ -836,14 +836,14 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
     )
     rep2 = brain.sleep_consolidate(episodes=ep2)["deep_sleep"]
     assert rep2["merged_count"] == 3
-    assert rep2["pruned_noise"] == 1
+    assert rep2["pruned_noise"] == 0
     assert rep2["world_commits_recorded"] == 1
     anom2_kinds = {a["kind"] for a in rep2["preserved_anomalies"]}
     assert "MOVED_LANDMARK" in anom2_kinds
     assert "NEW_LANDMARK" in anom2_kinds
 
     lms_v2 = {lm.label: lm for lm in brain.deep_sleep.get_landmarks(1)}
-    assert "cardboard_box" not in lms_v2  # ghost pruned
+    assert "cardboard_box" in lms_v2 and lms_v2["cardboard_box"].visits_absent == 1
     assert lms_v2["workbench"].permanence == "static_landmark"
     assert lms_v2["shelf"].permanence == "static_landmark"
     assert lms_v2["compressor"].permanence == "static_landmark"
@@ -852,6 +852,7 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
 
     # Visit 3 (t = 1800s / 30 min):
     # - workbench, shelf, bicycle, toolbox (at new spot) seen again
+    # - cardboard_box absent a 2nd time -> now pruned as transient ghost
     # - compressor MISSING -> MISSING_LANDMARK anomaly preserved, NOT pruned (was confirmed static!)
     ep3 = EpisodeData(
         episode_id="visit_3",
@@ -867,11 +868,12 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
     )
     rep3 = brain.sleep_consolidate(episodes=ep3)["deep_sleep"]
     assert rep3["merged_count"] == 4
-    assert rep3["pruned_noise"] == 0
+    assert rep3["pruned_noise"] == 1
     anom3_kinds = {a["kind"] for a in rep3["preserved_anomalies"]}
     assert "MISSING_LANDMARK" in anom3_kinds
 
     lms_v3 = {lm.label: lm for lm in brain.deep_sleep.get_landmarks(1)}
+    assert "cardboard_box" not in lms_v3  # ghost pruned after 2 observed absences
     assert len(lms_v3) == 5  # duplicate-free: workbench, shelf, compressor, toolbox, bicycle
     assert lms_v3["compressor"].status == "missing"  # preserved, NOT forgotten!
     assert lms_v3["bicycle"].permanence == "static_landmark"

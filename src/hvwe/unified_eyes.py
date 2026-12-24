@@ -56,7 +56,8 @@ class UnifiedEyesConfig:
     voxel_size_m: float = 0.20
     confirm_frames: int = 3
     confirm_prob: float = 0.65
-    min_det_conf: float = 0.25
+    min_det_conf: float = 0.18
+    tentative_max_misses: int = 4
     max_miss_in_view: int = 10
     ghost_sigma_max: float = 3.0
     assoc_dist_m: float = 1.20
@@ -711,10 +712,11 @@ class UnifiedEyes:
         # Tentative tracks must also be spatially coherent to accumulate confirmation evidence
         # (universally object-size-aware: large rigid hulls shift visible-surface centroids with viewpoint).
         obj_rad = max(float(np.max(tr.half_extents)), float(np.max(det["half_extents"])))
+        base_tent = 0.85 if tr.hits <= 1 else self.cfg.assoc_dist_m
         tent_gate = max(
-            self.cfg.assoc_dist_m,
-            0.75 * obj_rad + 0.35,
-            3.0 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
+            base_tent,
+            0.75 * obj_rad + 0.30,
+            2.5 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
         )
         if not tr.confirmed and dist > tent_gate:
             return
@@ -774,8 +776,12 @@ class UnifiedEyes:
         # Bayesian confirmation log-odds update (evidence weighted by quality * spatial coherence)
         coh_scale = max(0.35, eff_sigma, 0.35 * obj_rad)
         spatial_coh = math.exp(-0.5 * (innov_norm / coh_scale) ** 2)
-        p_ev = float(np.clip(0.50 + 0.42 * det["quality"] * spatial_coh, 0.52, 0.94))
-        tr.confirm_lo = float(np.clip(tr.confirm_lo + _logit(p_ev), -6.0, 10.0))
+        eff_q = math.sqrt(float(np.clip(det["quality"], 0.01, 1.0)))
+        if spatial_coh >= 0.25:
+            p_ev = float(np.clip(0.50 + 0.42 * eff_q * spatial_coh, 0.52, 0.94))
+            tr.confirm_lo = float(np.clip(tr.confirm_lo + _logit(p_ev), -6.0, 10.0))
+        else:
+            tr.confirm_lo = float(np.clip(tr.confirm_lo - 0.30, -6.0, 10.0))
 
         # Promotion check: tentative -> confirmed (re-verify track-level metric plausibility)
         if not tr.confirmed and tr.hits >= self.cfg.confirm_frames and tr.confirm_prob >= self.cfg.confirm_prob:
@@ -789,10 +795,13 @@ class UnifiedEyes:
     def _create_tentative(self, det: Dict[str, Any], t: float) -> WorldObjectTrack:
         oid = self._next_obj_id
         self._next_obj_id += 1
-        # Start below confirmation threshold so 1 single frame can never enter confirmed WorldMap
-        # unless confirm_frames == 1 explicitly.
-        init_p = float(np.clip(det["quality"], 0.05, 0.85))
-        init_lo = _logit(init_p) - (1.6 if self.cfg.confirm_frames > 1 else 0.0)
+        # Start from a skeptical prior + first observation log-likelihood ratio so 1 single frame
+        # can never enter confirmed WorldMap (unless confirm_frames == 1), while legitimate
+        # open-vocab detections (~0.18-0.30 conf) do not start below the rejection floor.
+        eff_q = math.sqrt(float(np.clip(det["quality"], 0.01, 1.0)))
+        p_ev0 = float(np.clip(0.50 + 0.42 * eff_q, 0.54, 0.94))
+        prior_lo = -1.20 if self.cfg.confirm_frames > 1 else 0.0
+        init_lo = float(np.clip(prior_lo + _logit(p_ev0), -3.0, 6.0))
         static_prior = float(det["confidence"]) * self.staticness.logodds(det["label"])
         tr = WorldObjectTrack(
             obj_id=oid,
@@ -829,10 +838,14 @@ class UnifiedEyes:
             in_v = self._in_camera_view(tr.kf.pos)
             tr.in_view = in_v
             if not tr.confirmed:
-                # Tentative candidate: drop fast if unobserved while in view (or stale out of view)
+                # Tentative candidate: tolerate brief open-vocab detector flicker (1 missed frame on
+                # a fresh 1-hit candidate, up to tentative_max_misses once >=2 coherent hits exist)
+                # while still rejecting 1-frame noise that never receives a second hit.
                 tr.consecutive_misses += 1
-                tr.confirm_lo -= 1.25 if in_v else 0.50
-                if tr.consecutive_misses >= 2 or tr.confirm_lo < -3.0:
+                tr.confirm_lo -= 0.30 if in_v else 0.12
+                max_m = max(2, int(self.cfg.tentative_max_misses))
+                miss_cap = 2 if tr.hits <= 1 else max_m
+                if tr.consecutive_misses >= miss_cap or tr.confirm_lo < -3.5:
                     to_remove.append(oid)
                     self.stats["tentative_rejected"] += 1
                 continue
@@ -1018,9 +1031,10 @@ class UnifiedEyes:
         matched, unmatched = self._associate(dets, t, dt)
         for oid, di in matched.items():
             self._update_track(self.tracks[oid], dets[di], t)
+        created_ids: Set[int] = set()
         for di in unmatched:
-            self._create_tentative(dets[di], t)
-        self._handle_unmatched_tracks(set(matched.keys()), t)
+            created_ids.add(self._create_tentative(dets[di], t).obj_id)
+        self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
         self._deduplicate_tracks()
 
         # 6. Emit ONLY confirmed 3D world objects to RightHemisphere

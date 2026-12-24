@@ -34,7 +34,8 @@ class DeepSleepConfig:
     static_min_visits: int = 2
     movable_stability_max: float = 0.65
     transient_presence_max: float = 0.45
-    prune_transient_min_absent: int = 1
+    prune_transient_min_absent: int = 2
+    coverage_dilation_m: float = 0.70
     visibility_radius_m: float = 6.0
     distill_to_property_memory: bool = True
     enable_alignment: bool = True
@@ -1307,20 +1308,28 @@ class DeepSleepConsolidator:
         )
 
     def _is_position_observed(self, pos_world: np.ndarray, episode: EpisodeData) -> bool:
-        """3-tier visibility check; returns False (no absence penalty) if no coverage data."""
+        """Visibility-aware check; returns False (no absence penalty) if outside observed footprint."""
         p = np.asarray(pos_world, dtype=np.float64).reshape(3)
 
         # Tier 1: explicit StructuralMap free-space carving
         if episode.structure is not None and hasattr(episode.structure, "is_free_at"):
             return bool(episode.structure.is_free_at(p, radius_m=0.25))
 
-        # Tier 2: explicit observed 3D bounding box
+        # Tier 2: aligned 2D observed floor/wall coverage footprint (dilated by coverage_dilation_m)
+        ep_wall, ep_floor, _ep_vs, _ep_fy = _extract_episode_structure(episode)
+        if len(ep_floor) > 0 or len(ep_wall) > 0:
+            parts = [arr for arr in (ep_floor, ep_wall) if len(arr) > 0]
+            cov_xz = np.vstack(parts)
+            dists_xz = np.linalg.norm(cov_xz - p[[0, 2]][None, :], axis=1)
+            return bool(float(np.min(dists_xz)) <= float(self.config.coverage_dilation_m))
+
+        # Tier 3: explicit observed 3D bounding box (synthetic / coverage-free episodes)
         if episode.observed_bounds is not None:
             bmin = np.asarray(episode.observed_bounds[0], dtype=np.float64).reshape(3)
             bmax = np.asarray(episode.observed_bounds[1], dtype=np.float64).reshape(3)
             return bool(np.all(p >= bmin) and np.all(p <= bmax))
 
-        # Tier 3: camera trajectory proximity
+        # Tier 4: camera trajectory proximity (fallback when no 2D coverage data exists)
         if episode.camera_trajectory is not None:
             traj = np.asarray(episode.camera_trajectory, dtype=np.float64).reshape(-1, 3)
             if len(traj) > 0:

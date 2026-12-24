@@ -36,7 +36,7 @@ if not VIDEO or not os.path.exists(VIDEO):
 VSTART, VSEC = float(E('HVWE_VIDEO_START', '0') or 0), float(E('HVWE_VIDEO_SEC', '0') or 0)
 EYES_CFG = None
 CFG = dict(fps=float(E('HVWE_E3_FPS', '5')), seg_s=float(E('HVWE_E3_SEG_S', '2')), fov=float(E('HVWE_E3_FOV', '70')),
-           blink_every=int(E('HVWE_E3_BLINK_EVERY', '0')), blur_ratio=0.25, calib_frames=25, free_f=E('HVWE_E3_FREE_F', '1') == '1', size_conf=0.4, scale_n=10, scale_s=30.0, budget=4, look_conf=0.15, pose_conf=0.35, obj_conf=float(E('HVWE_E3_MIN_CONF', '0.25')),
+           blink_every=int(E('HVWE_E3_BLINK_EVERY', '0')), blur_ratio=float(E('HVWE_E3_BLINK_BLUR_RATIO', '0.18')), calib_frames=25, free_f=E('HVWE_E3_FREE_F', '1') == '1', size_conf=0.4, scale_n=10, scale_s=30.0, budget=4, look_conf=0.15, pose_conf=0.35, obj_conf=float(E('HVWE_E3_MIN_CONF', '0.18')),
            eyes_only=E('HVWE_E3_EYES_ONLY', '0') == '1', horizons=(0.2, 0.5, 1.0), confirm_n=int(E('HVWE_E3_CONFIRM_FRAMES', '3')), ghost_sigma=6.0, px_err=2.0,
            fixed_inl=0.75, fixed_res=0.035, rekey_every=5, rekey_max=50, pitch_default=15.0, h_default=1.5, posture_max=2.5,
            voxel_size=float(E('HVWE_E3_VOXEL_SIZE', '0.20')), confirm_prob=float(E('HVWE_E3_CONFIRM_PROB', '0.65')),
@@ -80,12 +80,16 @@ from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, flo
                               to_pixel, up_from_pitch_roll, up_from_vps, vanishing_points, vertical_plane_point)
 from hvwe.ego_motion import SceneStabilizer
 from hvwe.eyes import (
+    DEFAULT_DEPTH_KF_MAX_DT_S,
+    DEFAULT_DEPTH_KF_ROT_DEG,
+    DEFAULT_DEPTH_KF_TRANS_M,
     DEFAULT_ZMAX_M,
     build_universal_vocab,
     clamp_focal_length_px,
     depth_focal_scale_factor,
     detect_upright_rotation_cw_deg,
     extract_depth_and_focal,
+    gravity_orientation_from_pose,
     is_metric_depth_model,
     load_poses,
     parse_eyes_runner_args,
@@ -93,6 +97,7 @@ from hvwe.eyes import (
     resolve_focal_length_px,
     resolve_geometry_mode,
     rotate_pose_track_upright,
+    should_run_depth_keyframe,
     should_use_known_scale,
 )
 from hvwe.ground import fit_floor, fit_floor_6dof, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
@@ -381,48 +386,62 @@ if E('HVWE_E3_CAMERA', 'auto') in ('fixed', 'moving'):
 cap.set(cv2.CAP_PROP_POS_MSEC, VSTART * 1000.0)
 ok, first = cap.read()
 first = _rot_frame(first)
-# наклон и фокус: (1) люди — рост любой, но не зависит от дальности, вертикали сходятся; (2) горизонт по линиям пола; (3) пол по глубине
-UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
-GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
-F_PX, GEO['f_src'] = resolve_focal_length_px(
-    default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, external_focal_px=EXT_F_PX
+# наклон и фокус: (0) прямой 6-DoF / 3-DoF gravity из внешней позы; иначе визуально: (1) люди; (2) горизонт по линиям пола; (3) пол по глубине
+_p0_grav = (
+    EXT_POSES.pose_for_frame(0, fallback_t=VSTART)
+    if (EXT_POSES is not None and EXT_POSES.poses and EXT_POSES.pose_mode in ('pose_6dof', 'rotation_3dof'))
+    else None
 )
-cal = calibrate_from_people(
-    feet_s, head_s, CX, CY, W, H,
-    f_fixed=(F_PX if GEO['f_src'] in ('external', 'depth_pro', 'vanishing points') else None),
-    f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'],
-)
-GEO['people_samples'] = len(feet_s)
-if cal is not None:
-    GEO['pitch_people'] = cal[0]
+if _p0_grav is not None:
     F_PX, GEO['f_src'] = resolve_focal_length_px(
-        default_focal_px=_F_DEFAULT, width=W, height=H,
-        depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, people_focal_px=cal[1], external_focal_px=EXT_F_PX,
+        default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, external_focal_px=EXT_F_PX
     )
-    UP0, GEO['up_src'] = up_from_pitch_roll(cal[0]), f'people self-calibration ({len(feet_s)} samples)'
-KK = (F_PX, W / 2.0, H / 2.0)
-if cal is not None:
-    pass
-elif UP0 is not None:
-    GEO['up_src'] = f'horizon from {len(segs0)} floor lines'
+    KK = (F_PX, W / 2.0, H / 2.0)
+    UP0, RC0, _p0, _r0 = gravity_orientation_from_pose(_p0_grav.R_c2w)
+    GEO['up_src'] = 'pose_6dof_gravity' if EXT_POSES.pose_mode == 'pose_6dof' else 'rotation_3dof_gravity'
+    GEO['people_samples'] = len(feet_s)
 else:
-    us, vs = floor_pixels(m0['floor'], [])
-    z = D0[vs.clip(0, H - 1), us.clip(0, W - 1)]
-    kz = (z > 0.3) & (z < 0.9 * ZMAX)
-    fl0 = fit_floor(np.stack([(us - CX) * z / F_PX, (CY - vs) * z / F_PX, z], 1)[kz]) if kz.sum() > 30 else None
-    if fl0 is not None:
-        n_ = fl0['n']; UP0 = np.array([n_[0], -n_[1], n_[2]]); GEO['up_src'] = 'floor plane from depth'
-    pr_ = pitch_roll(rc2w_from_up(UP0))[0] if UP0 is not None else None
-    if UP0 is None or not (-5.0 < pr_ < 80.0):
-        th = math.radians(CFG['pitch_default'])
-        UP0 = np.array([0.0, -math.cos(th), -math.sin(th)]); GEO['up_src'] = 'default pitch'; GEO['fallback'].append('pitch')
-RC0 = rc2w_from_up(UP0)
-_p0, _r0 = pitch_roll(RC0)
-if abs(_r0) > MAX_ROLL or not (-5.0 < _p0 < 80.0):
-    _safe_p = _p0 if (-5.0 < _p0 < 80.0) else CFG['pitch_default']
-    UP0 = up_from_pitch_roll(_safe_p, 0.0)
+    UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
+    GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
+    F_PX, GEO['f_src'] = resolve_focal_length_px(
+        default_focal_px=_F_DEFAULT, width=W, height=H, depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, external_focal_px=EXT_F_PX
+    )
+    cal = calibrate_from_people(
+        feet_s, head_s, CX, CY, W, H,
+        f_fixed=(F_PX if GEO['f_src'] in ('external', 'depth_pro', 'vanishing points') else None),
+        f0=F_PX, lean=lean_s, allow_free_f=CFG['free_f'],
+    )
+    GEO['people_samples'] = len(feet_s)
+    if cal is not None:
+        GEO['pitch_people'] = cal[0]
+        F_PX, GEO['f_src'] = resolve_focal_length_px(
+            default_focal_px=_F_DEFAULT, width=W, height=H,
+            depth_focal_px=F_DEPTH0, vp_focal_px=f_vp, people_focal_px=cal[1], external_focal_px=EXT_F_PX,
+        )
+        UP0, GEO['up_src'] = up_from_pitch_roll(cal[0]), f'people self-calibration ({len(feet_s)} samples)'
+    KK = (F_PX, W / 2.0, H / 2.0)
+    if cal is not None:
+        pass
+    elif UP0 is not None:
+        GEO['up_src'] = f'horizon from {len(segs0)} floor lines'
+    else:
+        us, vs = floor_pixels(m0['floor'], [])
+        z = D0[vs.clip(0, H - 1), us.clip(0, W - 1)]
+        kz = (z > 0.3) & (z < 0.9 * ZMAX)
+        fl0 = fit_floor(np.stack([(us - CX) * z / F_PX, (CY - vs) * z / F_PX, z], 1)[kz]) if kz.sum() > 30 else None
+        if fl0 is not None:
+            n_ = fl0['n']; UP0 = np.array([n_[0], -n_[1], n_[2]]); GEO['up_src'] = 'floor plane from depth'
+        pr_ = pitch_roll(rc2w_from_up(UP0))[0] if UP0 is not None else None
+        if UP0 is None or not (-5.0 < pr_ < 80.0):
+            th = math.radians(CFG['pitch_default'])
+            UP0 = np.array([0.0, -math.cos(th), -math.sin(th)]); GEO['up_src'] = 'default pitch'; GEO['fallback'].append('pitch')
     RC0 = rc2w_from_up(UP0)
-    GEO['fallback'].append(f'roll_clamped_from_{_r0:.1f}deg')
+    _p0, _r0 = pitch_roll(RC0)
+    if abs(_r0) > MAX_ROLL or not (-5.0 < _p0 < 80.0):
+        _safe_p = _p0 if (-5.0 < _p0 < 80.0) else CFG['pitch_default']
+        UP0 = up_from_pitch_roll(_safe_p, 0.0)
+        RC0 = rc2w_from_up(UP0)
+        GEO['fallback'].append(f'roll_clamped_from_{_r0:.1f}deg')
 us, vs = floor_pixels(m0['floor'], [])
 _h_bounds = (0.40, 3.00) if not FIXED else (0.30, 30.0)
 H_CAM = None
@@ -598,6 +617,13 @@ trk_ids = collections.defaultdict(set)
 stature = collections.defaultdict(list); posture_h = collections.defaultdict(list); sigs = {}
 layout_w, court_w, floor_w, look_hits, pose_rejected = [], [], [], 0, 0
 timing = collections.defaultdict(float); n_core = n_frames = n_blink = 0
+_DEPTH_KF_TRANS_M = float(E('HVWE_DEPTH_KF_TRANS_M', str(DEFAULT_DEPTH_KF_TRANS_M)))
+_DEPTH_KF_ROT_DEG = float(E('HVWE_DEPTH_KF_ROT_DEG', str(DEFAULT_DEPTH_KF_ROT_DEG)))
+_DEPTH_KF_MAX_DT_S = float(E('HVWE_DEPTH_KF_MAX_DT_S', str(DEFAULT_DEPTH_KF_MAX_DT_S)))
+_last_depth_R, _last_depth_t, _last_depth_time = None, None, None
+D = None
+depth_keyframes = 0
+depth_skipped = 0
 lap_med, balls_prev, ball_next, ball_dets = None, [], 0, 0
 t_end = VSTART + VSEC if VSEC > 0 else 1e18
 next_core, dt_core = VSTART, 1.0 / CFG['fps']
@@ -647,9 +673,6 @@ try:
         if t > t_end:
             break
         n_frames += 1
-        a = time.time()
-        orr = obj_net.track(frame, persist=True, tracker=TRK, conf=CFG['obj_conf'], verbose=False)[0]   # один трекер на всё, каждый кадр
-        timing['detect+track'] += time.time() - a
         if t + 1e-6 >= next_core:
             next_core += dt_core
             n_core += 1
@@ -663,12 +686,52 @@ try:
                     unified.step(FramePacket(timestamp=t, is_blur=True))   # моргание: мир живёт прогнозом
                 n_blink += 1
             else:
+                # Внешняя 6-DoF / 3-DoF поза (до глубины — нужна для motion-adaptive gating DepthPro)
+                _cam_pose_override = None
+                _ext_is_6dof = False
+                if EXT_POSES is not None:
+                    _f_intr = EXT_POSES.intrinsics_for_frame(n_frames - 1, target_w=W, target_h=H)
+                    if _f_intr is not None:
+                        FT = float(_f_intr.fx)
+                        unified.fov_half_tan = (W / 2.0) / FT
+                        stab.fov_half_tan = (W / 2.0) / FT
+                    _ext_pose = EXT_POSES.pose_for_frame(n_frames - 1, fallback_t=t)
+                    if _ext_pose is not None:
+                        if EXT_POSES.pose_mode == 'pose_6dof':
+                            _cam_pose_override = (_ext_pose.R_c2w, _ext_pose.t_c2w)
+                            _ext_is_6dof = True
+                        else:
+                            # rotation_3dof (raw IMU): keep gravity-aligned rotation while VO estimates translation
+                            _cam_pose_override = (_ext_pose.R_c2w, None)
                 a = time.time()
+                orr = obj_net.track(frame, persist=True, tracker=TRK, conf=CFG['obj_conf'], verbose=False)[0]   # детектор+трекер только на core-кадрах после blur-фильтра
+                timing['detect+track'] += time.time() - a; a = time.time()
                 if force_geo or t - last_seg >= CFG['seg_s']:    # пространство: полная разметка в начале и периодически
                     masks, last_seg, force_geo = segment(rgb), t, False
                     timing['segment'] += time.time() - a; a = time.time()
-                D = depth(rgb) if scale == 1.0 else (depth(rgb) * scale)
-                timing['depth'] += time.time() - a; a = time.time()
+                _run_depth_kf = should_run_depth_keyframe(
+                    curr_R=(_cam_pose_override[0] if _ext_is_6dof and _cam_pose_override is not None else None),
+                    curr_t=(_cam_pose_override[1] if _ext_is_6dof and _cam_pose_override is not None else None),
+                    curr_time=t,
+                    last_R=_last_depth_R,
+                    last_t=_last_depth_t,
+                    last_time=_last_depth_time,
+                    is_6dof=_ext_is_6dof,
+                    has_prev_depth=(D is not None),
+                    trans_thresh_m=_DEPTH_KF_TRANS_M,
+                    rot_thresh_deg=_DEPTH_KF_ROT_DEG,
+                    max_dt_s=_DEPTH_KF_MAX_DT_S,
+                )
+                if _run_depth_kf:
+                    D = depth(rgb) if scale == 1.0 else (depth(rgb) * scale)
+                    depth_keyframes += 1
+                    if _ext_is_6dof and _cam_pose_override is not None:
+                        _last_depth_R = np.asarray(_cam_pose_override[0], dtype=np.float64).copy()
+                        _last_depth_t = np.asarray(_cam_pose_override[1], dtype=np.float64).copy()
+                        _last_depth_time = float(t)
+                    timing['depth'] += time.time() - a; a = time.time()
+                else:
+                    depth_skipped += 1
                 ob = orr.boxes
                 ab = ob.xyxy.cpu().numpy() if ob is not None and len(ob) else np.zeros((0, 4))
                 acls = [orr.names[int(c)] for c in ob.cls.cpu().numpy()] if len(ab) else []
@@ -712,33 +775,21 @@ try:
                     lay[max(0, int(y1) - 4):int(y2) + 4, max(0, int(x1) - 4):int(x2) + 4] = 0
                 if lay.mean() < 255 * 0.05:
                     lay = None
-                _cam_pose_override = None
-                _ext_is_6dof = False
-                if EXT_POSES is not None:
-                    _f_intr = EXT_POSES.intrinsics_for_frame(n_frames - 1, target_w=W, target_h=H)
-                    if _f_intr is not None:
-                        FT = float(_f_intr.fx)
-                        unified.fov_half_tan = (W / 2.0) / FT
-                        stab.fov_half_tan = (W / 2.0) / FT
-                    _ext_pose = EXT_POSES.pose_for_frame(n_frames - 1, fallback_t=t)
-                    if _ext_pose is not None:
-                        if EXT_POSES.pose_mode == 'pose_6dof':
-                            _cam_pose_override = (_ext_pose.R_c2w, _ext_pose.t_c2w)
-                            _ext_is_6dof = True
-                        else:
-                            # rotation_3dof (raw IMU): keep gravity-aligned rotation while VO estimates translation
-                            _cam_pose_override = (_ext_pose.R_c2w, None)
-                elif FIXED:
+                if EXT_POSES is None and FIXED:
                     RC, FT = cam.step(_CLAHE.apply(gray), lay)
                     _cam_pose_override = (yaw2(RC), np.array([0.0, 0.0, H_CAM], dtype=np.float64))
                     _ext_is_6dof = True
                     unified.fov_half_tan = (W / 2.0) / FT
                     stab.fov_half_tan = (W / 2.0) / FT
                 timing['camera'] += time.time() - a; a = time.time()
-                pr = pose_net.predict(frame, classes=[0], conf=CFG['pose_conf'], verbose=False)[0]   # скелеты — к рамкам людей по IoU
-                timing['pose'] += time.time() - a; a = time.time()
-                pk = pr.keypoints.data.cpu().numpy() if pr.boxes is not None and len(pr.boxes) and pr.keypoints is not None else np.zeros((0, 17, 3))
-                pb = pr.boxes.xyxy.cpu().numpy() if len(pk) else np.zeros((0, 4))
+                if len(boxes) > 0:
+                    pr = pose_net.predict(frame, classes=[0], conf=CFG['pose_conf'], verbose=False)[0]   # скелеты — к рамкам людей по IoU
+                    timing['pose'] += time.time() - a; a = time.time()
+                    pk = pr.keypoints.data.cpu().numpy() if pr.boxes is not None and len(pr.boxes) and pr.keypoints is not None else np.zeros((0, 17, 3))
+                    pb = pr.boxes.xyxy.cpu().numpy() if len(pk) else np.zeros((0, 4))
+                else:
+                    pk = np.zeros((0, 17, 3))
+                    pb = np.zeros((0, 4))
                 kps = []
                 for b in boxes:
                     j, best = -1, 0.5
@@ -1303,6 +1354,8 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
          world=world_arm, eyes=eyes_arm, doors=len(stab.exit_zones), look_for_hits=look_hits,
          requests_issued=dict(queue.issued), ball_detections=ball_dets, ball_points=len(traj[ball]) if ball is not None else 0, passes=passes,
          timing_s={k_: round(v, 1) for k_, v in timing.items()},
+         depth_keyframes=int(depth_keyframes),
+         depth_skipped=int(depth_skipped),
          is_nature=False,
          run_ball=RUN_BALL,
          vocab=VOCAB,

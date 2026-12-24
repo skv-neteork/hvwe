@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, T
 
 import numpy as np
 
+from .camera_geom import pitch_roll, rc2w_from_up
 from .geometry_mode import GeometryMode, resolve_geometry_mode
 from .pose_io import (
     CameraIntrinsics,
@@ -23,6 +24,9 @@ from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConf
 
 DEFAULT_DEPTH_ID: str = "apple/DepthPro-hf"
 DEFAULT_ZMAX_M: float = 60.0
+DEFAULT_DEPTH_KF_TRANS_M: float = 0.15
+DEFAULT_DEPTH_KF_ROT_DEG: float = 6.0
+DEFAULT_DEPTH_KF_MAX_DT_S: float = 1.0
 
 UNIVERSAL_VOCAB: Tuple[str, ...] = (
     "person",
@@ -323,9 +327,98 @@ def parse_eyes_runner_args(
     return poses_val, str(ns.geometry_mode)
 
 
+def gravity_orientation_from_pose(
+    R_c2w: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Derive OpenCV-frame world-up vector, RC2W matrix, pitch_deg, and roll_deg from HVWE R_c2w.
+
+    HVWE pose convention (`pose_io.py`):
+      - World (`hvwe_yup`): +X right, +Y up, +Z forward
+      - Camera (`hvwe_ruf`): +X right, +Y up, +Z forward
+      - `R_c2w` maps camera-frame vectors to world-frame vectors, so world-up [0, 1, 0]^T
+        expressed in HVWE camera coordinates is `R_c2w.T @ [0, 1, 0] == R_c2w[1, :]`.
+    `camera_geom.py` uses OpenCV camera coordinates (`+X` right, `+Y` down, `+Z` forward),
+    so `up_cv = [up_hvwe[0], -up_hvwe[1], up_hvwe[2]]`.
+    """
+    R = np.asarray(R_c2w, dtype=np.float64).reshape(3, 3)
+    up_hvwe = R[1, :].copy()
+    n = float(np.linalg.norm(up_hvwe))
+    if not math.isfinite(n) or n < 1e-9:
+        up_hvwe = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        up_hvwe = up_hvwe / n
+    up_cv = np.array([up_hvwe[0], -up_hvwe[1], up_hvwe[2]], dtype=np.float64)
+    # Guard against exact +/-Z singularity in rc2w_from_up when camera points straight down/up
+    if abs(float(up_cv[2])) > 0.9999:
+        rc2w_cv = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [float(up_cv[0]), float(up_cv[1]), float(up_cv[2])],
+                [0.0, -float(math.copysign(1.0, up_cv[2])), 0.0],
+            ],
+            dtype=np.float64,
+        )
+    else:
+        rc2w_cv = rc2w_from_up(up_cv)
+    p_deg, r_deg = pitch_roll(rc2w_cv)
+    return up_cv, rc2w_cv, float(p_deg), float(r_deg)
+
+
+def should_run_depth_keyframe(
+    curr_R: Optional[np.ndarray],
+    curr_t: Optional[np.ndarray],
+    curr_time: float,
+    last_R: Optional[np.ndarray],
+    last_t: Optional[np.ndarray],
+    last_time: Optional[float],
+    is_6dof: bool,
+    has_prev_depth: bool,
+    trans_thresh_m: float = DEFAULT_DEPTH_KF_TRANS_M,
+    rot_thresh_deg: float = DEFAULT_DEPTH_KF_ROT_DEG,
+    max_dt_s: float = DEFAULT_DEPTH_KF_MAX_DT_S,
+) -> bool:
+    """Motion-adaptive DepthPro keyframe gate for 6-DoF pose streams.
+
+    Always runs depth when 6-DoF pose is unavailable or no previous depth map exists.
+    Under 6-DoF pose, runs a fresh depth keyframe when translation >= `trans_thresh_m`,
+    geodesic rotation >= `rot_thresh_deg`, or elapsed time >= `max_dt_s`.
+    """
+    if (
+        not is_6dof
+        or not has_prev_depth
+        or curr_R is None
+        or curr_t is None
+        or last_R is None
+        or last_t is None
+        or last_time is None
+    ):
+        return True
+    t0 = np.asarray(last_t, dtype=np.float64).reshape(3)
+    t1 = np.asarray(curr_t, dtype=np.float64).reshape(3)
+    R0 = np.asarray(last_R, dtype=np.float64).reshape(3, 3)
+    R1 = np.asarray(curr_R, dtype=np.float64).reshape(3, 3)
+    if not (np.all(np.isfinite(t0)) and np.all(np.isfinite(t1)) and np.all(np.isfinite(R0)) and np.all(np.isfinite(R1))):
+        return True
+    trans_m = float(np.linalg.norm(t1 - t0))
+    if trans_m >= float(trans_thresh_m):
+        return True
+    R_rel = R0.T @ R1
+    cos_ang = float(np.clip(0.5 * (float(np.trace(R_rel)) - 1.0), -1.0, 1.0))
+    rot_deg = math.degrees(math.acos(cos_ang))
+    if rot_deg >= float(rot_thresh_deg):
+        return True
+    dt = float(curr_time) - float(last_time)
+    if dt >= float(max_dt_s) or dt < 0.0:
+        return True
+    return False
+
+
 __all__ = [
     "DEFAULT_DEPTH_ID",
     "DEFAULT_ZMAX_M",
+    "DEFAULT_DEPTH_KF_TRANS_M",
+    "DEFAULT_DEPTH_KF_ROT_DEG",
+    "DEFAULT_DEPTH_KF_MAX_DT_S",
     "UNIVERSAL_VOCAB",
     "parse_class_list",
     "build_universal_vocab",
@@ -337,6 +430,8 @@ __all__ = [
     "parse_eyes_runner_args",
     "extract_depth_and_focal",
     "depth_focal_scale_factor",
+    "gravity_orientation_from_pose",
+    "should_run_depth_keyframe",
     "PoseTrack",
     "CameraIntrinsics",
     "load_poses",
