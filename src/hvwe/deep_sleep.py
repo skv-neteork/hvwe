@@ -94,6 +94,7 @@ class EpisodeData:
     floor_xz: Optional[np.ndarray] = None
     voxel_size_m: float = 0.2
     floor_y_world: Optional[float] = None
+    geometry_mode: str = "pose_6dof"
 
 
 @dataclass
