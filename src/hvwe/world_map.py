@@ -568,6 +568,27 @@ class StructuralMap:
                 return True
         return False
 
+    def wall_footprint(self) -> np.ndarray:
+        """World (x, z) centres of confirmed wall/structure columns (unique 2D XZ cells)."""
+        wall_xz = {
+            (k[0], k[2])
+            for k in (self._confirmed_keys(surface="wall") + self._confirmed_keys(surface="structure"))
+        }
+        if not wall_xz:
+            return np.zeros((0, 2), dtype=np.float64)
+        return np.asarray(sorted(wall_xz), dtype=np.float64) * self.voxel_size
+
+    def export_2d_layers(self) -> Dict[str, Any]:
+        """Export compact deduplicated 2D XZ wall and floor occupancy layers in world meters."""
+        walls = self.wall_footprint()
+        floors = self.traversable_footprint()
+        return {
+            "voxel_size_m": float(self.voxel_size),
+            "floor_y_world": round(float(self.ground_y), 4),
+            "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
+            "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in floors],
+        }
+
     def traversable_footprint(self) -> np.ndarray:
         """World (x, z) centres of confirmed walkable free space (excluding occupied wall columns)."""
         wall_xz = set()
@@ -666,6 +687,7 @@ class StructuralMap:
             s = self.voxel_surface(k)
             counts[s] = counts.get(s, 0) + 1
         free_n = sum(1 for lo in self.cells.values() if lo <= self.free_lo_thresh)
+        walls = self.wall_footprint()
         walk = self.traversable_footprint()
         free_area = float(len(walk)) * (self.voxel_size ** 2)
         if confirmed:
@@ -682,6 +704,7 @@ class StructuralMap:
         boxes = self.export_structural_boxes()
         return {
             "voxel_size_m": self.voxel_size,
+            "floor_y_world": round(float(self.ground_y), 4),
             "frames": int(self.frames),
             "total_voxels": int(len(self.cells)),
             "confirmed_occupied": int(len(confirmed)),
@@ -693,4 +716,6 @@ class StructuralMap:
             "bounds_min": bmin,
             "bounds_max": bmax,
             "structural_boxes_count": int(len(boxes)),
+            "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
+            "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walk],
         }

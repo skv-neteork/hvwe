@@ -45,6 +45,12 @@ class DeepSleepConfig:
     align_inlier_thresh_m: float = 0.55
     align_max_residual_m: float = 0.45
     align_min_baseline_m: float = 0.40
+    struct_min_wall_cells: int = 15
+    struct_min_wall_overlap: float = 0.35
+    struct_max_conflict_ratio: float = 0.25
+    struct_min_score: float = 0.35
+    struct_coarse_yaw_step_deg: float = 4.0
+    struct_top_k_peaks: int = 8
 
 
 @dataclass
@@ -83,6 +89,10 @@ class EpisodeData:
     structure: Any = None
     observed_bounds: Optional[Tuple[Sequence[float], Sequence[float]]] = None
     camera_trajectory: Optional[np.ndarray] = None
+    wall_xz: Optional[np.ndarray] = None
+    floor_xz: Optional[np.ndarray] = None
+    voxel_size_m: float = 0.2
+    floor_y_world: Optional[float] = None
 
 
 @dataclass
@@ -143,6 +153,7 @@ class AlignmentInfo:
     """Result of gravity-aligned SE(2)+dy episode-to-memory frame alignment."""
 
     status: str = "first_episode"  # "first_episode" | "aligned" | "unaligned" | "disabled"
+    method: str = "none"  # "structural_se2" | "landmark_se2" | "none"
     yaw_deg: float = 0.0
     tx: float = 0.0
     tz: float = 0.0
@@ -150,11 +161,15 @@ class AlignmentInfo:
     inliers: int = 0
     inlier_ratio: float = 0.0
     residual_m: float = 0.0
+    wall_overlap: float = 0.0
+    floor_overlap: float = 0.0
+    conflict_ratio: float = 0.0
     reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "status": str(self.status),
+            "method": str(self.method),
             "yaw_deg": round(float(self.yaw_deg), 3),
             "tx": round(float(self.tx), 4),
             "tz": round(float(self.tz), 4),
@@ -162,6 +177,9 @@ class AlignmentInfo:
             "inliers": int(self.inliers),
             "inlier_ratio": round(float(self.inlier_ratio), 4),
             "residual_m": round(float(self.residual_m), 4),
+            "wall_overlap": round(float(self.wall_overlap), 4),
+            "floor_overlap": round(float(self.floor_overlap), 4),
+            "conflict_ratio": round(float(self.conflict_ratio), 4),
             "reason": str(self.reason),
         }
 
@@ -230,6 +248,127 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(va, vb) / (na * nb))
 
 
+def _rot2_yaw(yaw_rad: float) -> np.ndarray:
+    """2D XZ rotation matching HVWE 3D R_y(yaw) around +Y up: xz_new = R @ xz."""
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    return np.array([[c, s], [-s, c]], dtype=np.float64)
+
+
+def _yaw_deg_from_rot2(R: np.ndarray) -> float:
+    """Extract yaw in degrees (-180, 180] consistent with _rot2_yaw."""
+    return float(math.degrees(math.atan2(float(R[0, 1]), float(R[0, 0]))))
+
+
+def _norm_angle_deg(deg: float) -> float:
+    a = ((float(deg) + 180.0) % 360.0) - 180.0
+    return 180.0 if a <= -180.0 else a
+
+
+def _angle_diff_deg(a: float, b: float) -> float:
+    return abs(((float(a) - float(b) + 180.0) % 360.0) - 180.0)
+
+
+def _next_pow2(n: int) -> int:
+    return 1 << max(1, (int(n) - 1).bit_length())
+
+
+def _clean_xz(arr: Any) -> np.ndarray:
+    if arr is None:
+        return np.zeros((0, 2), dtype=np.float64)
+    a = np.asarray(arr, dtype=np.float64)
+    if a.size == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    a = a.reshape(-1, 2)
+    finite = np.all(np.isfinite(a), axis=1)
+    return a[finite]
+
+
+def _dedup_xz(pts: np.ndarray, vs: float) -> np.ndarray:
+    pts_c = _clean_xz(pts)
+    if len(pts_c) == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    v = max(0.05, float(vs))
+    q = np.rint(pts_c / v).astype(np.int64)
+    uq = np.unique(q, axis=0)
+    return uq.astype(np.float64) * v
+
+
+def _dilate_3x3_weighted(grid: np.ndarray, w_orth: float = 0.65, w_diag: float = 0.40) -> np.ndarray:
+    """Pure-NumPy 3x3 weighted max dilation of a 2D float grid."""
+    h, w = grid.shape
+    padded = np.pad(grid, 1, mode="constant", constant_values=0.0)
+    out = grid.copy()
+    for dx in (-1, 0, 1):
+        for dz in (-1, 0, 1):
+            if dx == 0 and dz == 0:
+                continue
+            weight = w_orth if (dx == 0 or dz == 0) else w_diag
+            shifted = padded[1 + dx : 1 + dx + h, 1 + dz : 1 + dz + w] * weight
+            np.maximum(out, shifted, out=out)
+    return out
+
+
+def _inner_floor_mask(floor_grid: np.ndarray, wall_grid: np.ndarray) -> np.ndarray:
+    """Interior free-floor cells strictly separated from any wall cell (no wall in 3x3)."""
+    wall_near = _dilate_3x3_weighted(wall_grid, w_orth=1.0, w_diag=1.0) > 0.5
+    return np.where((floor_grid > 0.5) & (~wall_near), 1.0, 0.0)
+
+
+def _wall_dist_grid(wall_grid: np.ndarray, vs: float, radius_cells: int = 2) -> np.ndarray:
+    """Approximate 2D Euclidean distance to nearest wall cell within radius_cells (pure NumPy)."""
+    h, w = wall_grid.shape
+    cap = float(radius_cells + 1) * vs
+    dist = np.where(wall_grid > 0.5, 0.0, cap)
+    padded = np.pad(wall_grid > 0.5, radius_cells, mode="constant", constant_values=False)
+    for dx in range(-radius_cells, radius_cells + 1):
+        for dz in range(-radius_cells, radius_cells + 1):
+            if dx == 0 and dz == 0:
+                continue
+            d_m = math.hypot(dx, dz) * vs
+            shifted = padded[
+                radius_cells + dx : radius_cells + dx + h,
+                radius_cells + dz : radius_cells + dz + w,
+            ]
+            dist = np.where(shifted & (d_m < dist), d_m, dist)
+    return dist
+
+
+def _extract_episode_structure(
+    episode: EpisodeData,
+) -> Tuple[np.ndarray, np.ndarray, float, Optional[float]]:
+    """Extract (wall_xz, floor_xz, voxel_size_m, floor_y_world) from EpisodeData or its structure."""
+    vs = max(0.05, float(episode.voxel_size_m or 0.2))
+    floor_y = None if episode.floor_y_world is None else float(episode.floor_y_world)
+    wall_raw = episode.wall_xz
+    floor_raw = episode.floor_xz
+
+    st = episode.structure
+    if st is not None:
+        if isinstance(st, dict):
+            src = st.get("structure") if ("wall_xz" not in st and isinstance(st.get("structure"), dict)) else st
+            if "voxel_size_m" in src and src["voxel_size_m"] is not None:
+                vs = max(0.05, float(src["voxel_size_m"]))
+            if floor_y is None and src.get("floor_y_world") is not None:
+                floor_y = float(src["floor_y_world"])
+            if wall_raw is None and src.get("wall_xz") is not None:
+                wall_raw = src["wall_xz"]
+            if floor_raw is None and src.get("floor_xz") is not None:
+                floor_raw = src["floor_xz"]
+        else:
+            if hasattr(st, "voxel_size"):
+                vs = max(0.05, float(getattr(st, "voxel_size")))
+            if floor_y is None and hasattr(st, "ground_y"):
+                floor_y = float(getattr(st, "ground_y"))
+            if wall_raw is None and hasattr(st, "wall_footprint"):
+                wall_raw = st.wall_footprint()
+            if floor_raw is None and hasattr(st, "traversable_footprint"):
+                floor_raw = st.traversable_footprint()
+
+    wall_xz = _dedup_xz(_clean_xz(wall_raw), vs)
+    floor_xz = _dedup_xz(_clean_xz(floor_raw), vs)
+    return wall_xz, floor_xz, vs, floor_y
+
+
 class DeepSleepConsolidator:
     """Offline multi-episode spatial & permanence consolidator backed by SQLite."""
 
@@ -284,6 +423,18 @@ class DeepSleepConsolidator:
                 timestamp    REAL NOT NULL,
                 n_objects    INTEGER NOT NULL,
                 report_json  TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deep_sleep_space_structure (
+                space_id      INTEGER PRIMARY KEY,
+                voxel_size_m  REAL NOT NULL,
+                floor_y_world REAL,
+                wall_xz_json  TEXT NOT NULL,
+                floor_xz_json TEXT NOT NULL,
+                updated_ts    REAL NOT NULL
             )
             """
         )
@@ -399,6 +550,94 @@ class DeepSleepConsolidator:
         ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_space_structure(self, space_id: int) -> Optional[Dict[str, Any]]:
+        """Load persisted 2D wall/floor occupancy structure for a space_id, or None."""
+        row = self.conn.execute(
+            "SELECT voxel_size_m, floor_y_world, wall_xz_json, floor_xz_json, updated_ts "
+            "FROM deep_sleep_space_structure WHERE space_id = ?",
+            (int(space_id),),
+        ).fetchone()
+        if not row:
+            return None
+        vs = max(0.05, float(row[0]))
+        floor_y = None if row[1] is None else float(row[1])
+        wall_xz = _clean_xz(json.loads(row[2])) if row[2] else np.zeros((0, 2), dtype=np.float64)
+        floor_xz = _clean_xz(json.loads(row[3])) if row[3] else np.zeros((0, 2), dtype=np.float64)
+        return {
+            "space_id": int(space_id),
+            "voxel_size_m": vs,
+            "floor_y_world": floor_y,
+            "wall_xz": wall_xz,
+            "floor_xz": floor_xz,
+            "updated_ts": float(row[4]),
+        }
+
+    def _upsert_space_structure(
+        self,
+        space_id: int,
+        voxel_size_m: float,
+        floor_y_world: Optional[float],
+        wall_xz: np.ndarray,
+        floor_xz: np.ndarray,
+        ts: float,
+    ) -> None:
+        vs = max(0.05, float(voxel_size_m))
+        w_dedup = _dedup_xz(wall_xz, vs)
+        f_dedup = _dedup_xz(floor_xz, vs)
+        # Keep floor cells disjoint from confirmed wall cells
+        if len(w_dedup) > 0 and len(f_dedup) > 0:
+            w_keys = {(int(r[0]), int(r[1])) for r in np.rint(w_dedup / vs).astype(np.int64)}
+            f_q = np.rint(f_dedup / vs).astype(np.int64)
+            keep = [i for i, r in enumerate(f_q) if (int(r[0]), int(r[1])) not in w_keys]
+            f_dedup = f_dedup[keep] if keep else np.zeros((0, 2), dtype=np.float64)
+
+        w_list = [[round(float(x), 3), round(float(z), 3)] for x, z in w_dedup]
+        f_list = [[round(float(x), 3), round(float(z), 3)] for x, z in f_dedup]
+        self.conn.execute(
+            """
+            INSERT INTO deep_sleep_space_structure (
+                space_id, voxel_size_m, floor_y_world, wall_xz_json, floor_xz_json, updated_ts
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(space_id) DO UPDATE SET
+                voxel_size_m=excluded.voxel_size_m,
+                floor_y_world=excluded.floor_y_world,
+                wall_xz_json=excluded.wall_xz_json,
+                floor_xz_json=excluded.floor_xz_json,
+                updated_ts=excluded.updated_ts
+            """,
+            (
+                int(space_id),
+                vs,
+                None if floor_y_world is None else float(floor_y_world),
+                json.dumps(w_list, separators=(",", ":")),
+                json.dumps(f_list, separators=(",", ":")),
+                float(ts),
+            ),
+        )
+
+    def _merge_space_structure(
+        self,
+        space_id: int,
+        ep_wall: np.ndarray,
+        ep_floor: np.ndarray,
+        ep_vs: float,
+        ep_floor_y: Optional[float],
+        ts: float,
+    ) -> None:
+        if len(ep_wall) == 0 and len(ep_floor) == 0:
+            return
+        cur = self.get_space_structure(space_id)
+        if cur is None:
+            self._upsert_space_structure(space_id, ep_vs, ep_floor_y, ep_wall, ep_floor, ts)
+            return
+        vs = cur["voxel_size_m"]
+        mem_w = cur["wall_xz"]
+        mem_f = cur["floor_xz"]
+        merged_w = np.vstack([mem_w, ep_wall]) if (len(mem_w) > 0 and len(ep_wall) > 0) else (mem_w if len(mem_w) > 0 else ep_wall)
+        merged_f = np.vstack([mem_f, ep_floor]) if (len(mem_f) > 0 and len(ep_floor) > 0) else (mem_f if len(mem_f) > 0 else ep_floor)
+        floor_y = cur["floor_y_world"] if cur["floor_y_world"] is not None else ep_floor_y
+        self._upsert_space_structure(space_id, vs, floor_y, merged_w, merged_f, ts)
+
     # ------------------------------------------------------------------ core steps
 
     @staticmethod
@@ -472,14 +711,375 @@ class DeepSleepConsolidator:
             else:
                 new_traj = traj.copy()
 
+        ep_wall, ep_floor, ep_vs, ep_floor_y = _extract_episode_structure(episode)
+        new_wall = (ep_wall @ R.T + t_xz[None, :]) if len(ep_wall) > 0 else episode.wall_xz
+        new_floor = (ep_floor @ R.T + t_xz[None, :]) if len(ep_floor) > 0 else episode.floor_xz
+        new_floor_y = (float(ep_floor_y) + float(dy)) if ep_floor_y is not None else episode.floor_y_world
+        is_identity = (
+            float(np.max(np.abs(R - np.eye(2)))) < 1e-9
+            and float(np.max(np.abs(t_xz))) < 1e-9
+            and abs(float(dy)) < 1e-9
+        )
+
         return EpisodeData(
             episode_id=episode.episode_id,
             space_id=episode.space_id,
             timestamp=episode.timestamp,
             objects=new_objs,
-            structure=episode.structure,
+            structure=episode.structure if is_identity else None,
             observed_bounds=new_bounds,
             camera_trajectory=new_traj,
+            wall_xz=new_wall,
+            floor_xz=new_floor,
+            voxel_size_m=ep_vs,
+            floor_y_world=new_floor_y,
+        )
+
+    def _align_structural_se2(
+        self,
+        episode: EpisodeData,
+        mem_struct: Dict[str, Any],
+        ep_wall: np.ndarray,
+        ep_floor: np.ndarray,
+        ep_floor_y: Optional[float],
+        existing: Sequence[ConsolidatedLandmark],
+    ) -> Tuple[EpisodeData, AlignmentInfo]:
+        """Pure-NumPy 2D wall+floor occupancy-grid SE(2)+dy alignment via FFT + fine refinement."""
+        cfg = self.config
+        vs = max(0.05, float(mem_struct["voxel_size_m"]))
+        mem_wall = _dedup_xz(mem_struct["wall_xz"], vs)
+        mem_floor = _dedup_xz(mem_struct["floor_xz"], vs)
+        mem_floor_y = mem_struct.get("floor_y_world")
+
+        # 1. Build memory 2D grids on (Hx, Hz) with 2-cell padding
+        mem_all = np.vstack([mem_wall, mem_floor]) if len(mem_floor) > 0 else mem_wall
+        mem_q_all = np.rint(mem_all / vs).astype(np.int64)
+        mem_min_q = mem_q_all.min(axis=0) - 2
+        mem_max_q = mem_q_all.max(axis=0) + 2
+        hx = int(mem_max_q[0] - mem_min_q[0] + 1)
+        hz = int(mem_max_q[1] - mem_min_q[1] + 1)
+
+        m_wall = np.zeros((hx, hz), dtype=np.float64)
+        mw_q = np.rint(mem_wall / vs).astype(np.int64) - mem_min_q[None, :]
+        m_wall[mw_q[:, 0], mw_q[:, 1]] = 1.0
+
+        m_floor = np.zeros((hx, hz), dtype=np.float64)
+        if len(mem_floor) > 0:
+            mf_q = np.rint(mem_floor / vs).astype(np.int64) - mem_min_q[None, :]
+            m_floor[mf_q[:, 0], mf_q[:, 1]] = 1.0
+            m_floor[m_wall > 0.5] = 0.0
+
+        m_wall_dil = _dilate_3x3_weighted(m_wall, w_orth=0.65, w_diag=0.40)
+        m_floor_in = _inner_floor_mask(m_floor, m_wall)
+
+        # Precompute episode's own unrotated inner-floor grid for fast symmetric conflict check
+        ep_all0 = np.vstack([ep_wall, ep_floor]) if len(ep_floor) > 0 else ep_wall
+        ep_q0 = np.rint(ep_all0 / vs).astype(np.int64)
+        ep0_min_q = ep_q0.min(axis=0) - 2
+        ep0_max_q = ep_q0.max(axis=0) + 2
+        ex0 = int(ep0_max_q[0] - ep0_min_q[0] + 1)
+        ez0 = int(ep0_max_q[1] - ep0_min_q[1] + 1)
+        e0_wall = np.zeros((ex0, ez0), dtype=np.float64)
+        ew0_q = np.rint(ep_wall / vs).astype(np.int64) - ep0_min_q[None, :]
+        e0_wall[ew0_q[:, 0], ew0_q[:, 1]] = 1.0
+        e0_floor = np.zeros((ex0, ez0), dtype=np.float64)
+        if len(ep_floor) > 0:
+            ef0_q = np.rint(ep_floor / vs).astype(np.int64) - ep0_min_q[None, :]
+            e0_floor[ef0_q[:, 0], ef0_q[:, 1]] = 1.0
+            e0_floor[e0_wall > 0.5] = 0.0
+        e0_floor_in_bool = _inner_floor_mask(e0_floor, e0_wall) > 0.5
+        has_ep_floor_in = bool(np.any(e0_floor_in_bool))
+
+        # 2. Precompute fixed-size FFTs for memory grids ONCE
+        ep_diam = float(np.linalg.norm(ep_all0.max(axis=0) - ep_all0.min(axis=0)))
+        max_ep_cells = int(math.ceil(ep_diam / vs)) + 6
+        nx = _next_pow2(hx + max_ep_cells)
+        nz = _next_pow2(hz + max_ep_cells)
+
+        def _rfft_pad(arr: np.ndarray) -> np.ndarray:
+            return np.fft.rfft2(arr, s=(nx, nz))
+
+        f_mw_dil = _rfft_pad(m_wall_dil)
+        f_mw = _rfft_pad(m_wall)
+        f_mf = _rfft_pad(m_floor)
+        f_mf_in = _rfft_pad(m_floor_in)
+
+        w_ww = 3.0
+        w_ff = 0.6
+        w_conf = 2.5
+
+        # 3. Coarse 360-degree yaw sweep via 2D FFT cross-correlation
+        step_deg = max(1.0, float(cfg.struct_coarse_yaw_step_deg))
+        coarse_peaks: List[Tuple[float, float, float, float]] = []
+        yaws = np.arange(0.0, 360.0, step_deg, dtype=np.float64)
+        for y_deg in yaws:
+            R = _rot2_yaw(math.radians(float(y_deg)))
+            rw = ep_wall @ R.T
+            rf = (ep_floor @ R.T) if len(ep_floor) > 0 else np.zeros((0, 2), dtype=np.float64)
+            r_all = np.vstack([rw, rf]) if len(rf) > 0 else rw
+            r_q = np.rint(r_all / vs).astype(np.int64)
+            ep_min_q = r_q.min(axis=0) - 1
+            ep_max_q = r_q.max(axis=0) + 1
+            ex = int(ep_max_q[0] - ep_min_q[0] + 1)
+            ez = int(ep_max_q[1] - ep_min_q[1] + 1)
+
+            ew = np.zeros((ex, ez), dtype=np.float64)
+            rw_q = np.rint(rw / vs).astype(np.int64) - ep_min_q[None, :]
+            ew[rw_q[:, 0], rw_q[:, 1]] = 1.0
+
+            ef = np.zeros((ex, ez), dtype=np.float64)
+            if len(rf) > 0:
+                rf_q = np.rint(rf / vs).astype(np.int64) - ep_min_q[None, :]
+                ef[rf_q[:, 0], rf_q[:, 1]] = 1.0
+                ef[ew > 0.5] = 0.0
+            ef_in = _inner_floor_mask(ef, ew)
+
+            f_ew = _rfft_pad(ew)
+            f_ef = _rfft_pad(ef)
+            f_ef_in = _rfft_pad(ef_in)
+            f_tot = (
+                w_ww * f_mw_dil * np.conj(f_ew)
+                + w_ff * f_mf * np.conj(f_ef)
+                - w_conf * (f_mf_in * np.conj(f_ew) + f_mw * np.conj(f_ef_in))
+            )
+            score_map = np.fft.irfft2(f_tot, s=(nx, nz))
+            flat_idx = int(np.argmax(score_map))
+            sx_raw, sz_raw = divmod(flat_idx, nz)
+            peak_val = float(score_map[sx_raw, sz_raw])
+            sx = sx_raw if sx_raw < hx else (sx_raw - nx)
+            sz = sz_raw if sz_raw < hz else (sz_raw - nz)
+            tx = float((mem_min_q[0] - ep_min_q[0] + sx) * vs)
+            tz = float((mem_min_q[1] - ep_min_q[1] + sz) * vs)
+            coarse_peaks.append((peak_val, float(y_deg), tx, tz))
+
+        # Select top-K distinct yaw peaks (separated by >= 15 deg)
+        coarse_peaks.sort(key=lambda item: item[0], reverse=True)
+        top_k = max(1, int(cfg.struct_top_k_peaks))
+        selected_peaks: List[Tuple[float, float, float, float]] = []
+        for cand in coarse_peaks:
+            if all(_angle_diff_deg(cand[1], prev[1]) >= 15.0 for prev in selected_peaks):
+                selected_peaks.append(cand)
+                if len(selected_peaks) >= top_k:
+                    break
+        if not selected_peaks:
+            selected_peaks = coarse_peaks[:1]
+
+        # 4. Precompute exact geometric lookup tables for fine refinement
+        m_wall_near = _dilate_3x3_weighted(m_wall, w_orth=1.0, w_diag=1.0) > 0.5
+        m_floor_near = _dilate_3x3_weighted(m_floor, w_orth=1.0, w_diag=1.0) > 0.5
+        m_floor_in_bool = m_floor_in > 0.5
+        m_wall_dist = _wall_dist_grid(m_wall, vs=vs, radius_cells=2)
+        has_floor = len(mem_floor) >= 10 and len(ep_floor) >= 10
+
+        # Precompute same-label object pairs for modest secondary symmetry tie-breaker
+        obj_cands: List[Tuple[int, int]] = []
+        mem_xyz = np.array([lm.xyz for lm in existing], dtype=np.float64) if existing else np.zeros((0, 3), dtype=np.float64)
+        ep_xyz = np.array([o.xyz for o in episode.objects], dtype=np.float64) if episode.objects else np.zeros((0, 3), dtype=np.float64)
+        if len(mem_xyz) > 0 and len(ep_xyz) > 0:
+            for li, lm in enumerate(existing):
+                ll = _norm_label(lm.label)
+                for oi, obj in enumerate(episode.objects):
+                    if _norm_label(obj.label) == ll:
+                        obj_cands.append((li, oi))
+        obj_denom = max(1, min(len(existing), len(episode.objects))) if obj_cands else 1
+        inlier_thr = float(cfg.align_inlier_thresh_m)
+        dy_tol = float(cfg.align_dy_tol_m)
+
+        dy_base = (
+            float(mem_floor_y - ep_floor_y)
+            if (mem_floor_y is not None and ep_floor_y is not None)
+            else None
+        )
+        n_ep_wall = max(1, len(ep_wall))
+        n_ep_floor = max(1, len(ep_floor))
+        conflict_denom_mw = max(1, min(len(mem_wall), len(ep_wall)))
+
+        def _eval_candidate(
+            y_deg: float, tx: float, tz: float
+        ) -> Tuple[float, float, float, float, float, float, int, float, float]:
+            R = _rot2_yaw(math.radians(y_deg))
+            t_vec = np.array([tx, tz], dtype=np.float64)
+            tw = ep_wall @ R.T + t_vec[None, :]
+            tw_q = np.rint(tw / vs).astype(np.int64) - mem_min_q[None, :]
+            in_b = (
+                (tw_q[:, 0] >= 0)
+                & (tw_q[:, 0] < hx)
+                & (tw_q[:, 1] >= 0)
+                & (tw_q[:, 1] < hz)
+            )
+            w_hits = np.zeros(len(ep_wall), dtype=bool)
+            c_ew_hits = np.zeros(len(ep_wall), dtype=bool)
+            w_dists = np.full(len(ep_wall), 3.0 * vs, dtype=np.float64)
+            if np.any(in_b):
+                ix = tw_q[in_b, 0]
+                iz = tw_q[in_b, 1]
+                w_hits[in_b] = m_wall_near[ix, iz]
+                c_ew_hits[in_b] = m_floor_in_bool[ix, iz]
+                w_dists[in_b] = m_wall_dist[ix, iz]
+            wall_ov = float(np.sum(w_hits) / n_ep_wall)
+            c_ew_mf = float(np.sum(c_ew_hits) / n_ep_wall)
+            res_m = float(np.mean(w_dists[w_hits])) if np.any(w_hits) else float(3.0 * vs)
+
+            floor_ov = 0.0
+            if has_floor:
+                tf = ep_floor @ R.T + t_vec[None, :]
+                tf_q = np.rint(tf / vs).astype(np.int64) - mem_min_q[None, :]
+                in_bf = (
+                    (tf_q[:, 0] >= 0)
+                    & (tf_q[:, 0] < hx)
+                    & (tf_q[:, 1] >= 0)
+                    & (tf_q[:, 1] < hz)
+                )
+                if np.any(in_bf):
+                    f_hits = m_floor_near[tf_q[in_bf, 0], tf_q[in_bf, 1]]
+                    floor_ov = float(np.sum(f_hits) / n_ep_floor)
+
+            c_mw_ef = 0.0
+            if has_ep_floor_in:
+                mw_ep = (mem_wall - t_vec[None, :]) @ R
+                mw_ep_q = np.rint(mw_ep / vs).astype(np.int64) - ep0_min_q[None, :]
+                in_be = (
+                    (mw_ep_q[:, 0] >= 0)
+                    & (mw_ep_q[:, 0] < ex0)
+                    & (mw_ep_q[:, 1] >= 0)
+                    & (mw_ep_q[:, 1] < ez0)
+                )
+                if np.any(in_be):
+                    n_mw_conf = int(np.sum(e0_floor_in_bool[mw_ep_q[in_be, 0], mw_ep_q[in_be, 1]]))
+                    c_mw_ef = float(n_mw_conf / conflict_denom_mw)
+
+            conflict = max(c_ew_mf, c_mw_ef)
+            struct_score = (
+                (0.65 * wall_ov + 0.35 * floor_ov - 1.5 * conflict)
+                if has_floor
+                else (wall_ov - 1.5 * conflict)
+            )
+
+            # Modest secondary tie-breaker from same-label object proximity
+            obj_inliers = 0
+            dy_val = dy_base if dy_base is not None else 0.0
+            if obj_cands:
+                pred_xz = ep_xyz[:, [0, 2]] @ R.T + t_vec[None, :]
+                scored_o: List[Tuple[float, int, int]] = []
+                for li, oi in obj_cands:
+                    dxz = float(np.linalg.norm(pred_xz[oi] - mem_xyz[li, [0, 2]]))
+                    if dxz <= inlier_thr:
+                        if dy_base is None or abs(float((ep_xyz[oi, 1] + dy_base) - mem_xyz[li, 1])) <= dy_tol:
+                            scored_o.append((dxz, li, oi))
+                scored_o.sort(key=lambda x: x[0])
+                ul: set = set()
+                uo: set = set()
+                dy_samples: List[float] = []
+                for _d, li, oi in scored_o:
+                    if li in ul or oi in uo:
+                        continue
+                    ul.add(li)
+                    uo.add(oi)
+                    obj_inliers += 1
+                    dy_samples.append(float(mem_xyz[li, 1] - ep_xyz[oi, 1]))
+                if dy_base is None and dy_samples:
+                    dy_val = float(np.median(dy_samples))
+
+            obj_ratio = float(obj_inliers / obj_denom) if obj_cands else 0.0
+            rank_score = struct_score + 0.08 * min(1.0, obj_ratio) - 0.05 * (res_m / max(vs, 0.1))
+            return (
+                rank_score,
+                struct_score,
+                wall_ov,
+                floor_ov,
+                conflict,
+                res_m,
+                obj_inliers,
+                obj_ratio,
+                dy_val,
+            )
+
+        # 5. Fine refinement around each top-K peak
+        best: Optional[Tuple[float, float, float, float, float, float, float, float, float, int, float, float]] = None
+        # tuple: (rank_score, struct_score, yaw_deg, tx, tz, wall_ov, floor_ov, conflict, res_m, obj_inl, obj_ratio, dy)
+        coarse_shift = (-vs, 0.0, vs)
+        fine_shift = (-0.5 * vs, 0.0, 0.5 * vs)
+        for _pk_val, y0, tx0, tz0 in selected_peaks:
+            local_best = None
+            for dyaw in range(-4, 5):
+                yy = y0 + float(dyaw)
+                for dx in coarse_shift:
+                    for dz in coarse_shift:
+                        ev = _eval_candidate(yy, tx0 + dx, tz0 + dz)
+                        if local_best is None or ev[0] > local_best[0]:
+                            local_best = (ev[0], ev[1], yy, tx0 + dx, tz0 + dz, ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], ev[8])
+            assert local_best is not None
+            _, _, yb, txb, tzb, *_ = local_best
+            for dyaw_f in (-0.5, 0.0, 0.5):
+                yy = yb + dyaw_f
+                for dx in fine_shift:
+                    for dz in fine_shift:
+                        ev = _eval_candidate(yy, txb + dx, tzb + dz)
+                        if local_best is None or ev[0] > local_best[0]:
+                            local_best = (ev[0], ev[1], yy, txb + dx, tzb + dz, ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], ev[8])
+            if best is None or local_best[0] > best[0]:
+                best = local_best
+
+        assert best is not None
+        (
+            _rank_sc,
+            struct_sc,
+            best_yaw_raw,
+            best_tx,
+            best_tz,
+            best_wall_ov,
+            best_floor_ov,
+            best_conflict,
+            best_res_m,
+            best_obj_inl,
+            best_obj_ratio,
+            best_dy,
+        ) = best
+        best_yaw = _norm_angle_deg(best_yaw_raw)
+        R_best = _rot2_yaw(math.radians(best_yaw))
+        t_best = np.array([best_tx, best_tz], dtype=np.float64)
+
+        # 6. CoMP-style strict safe refusal
+        refusal_reason = ""
+        if best_wall_ov < float(cfg.struct_min_wall_overlap):
+            refusal_reason = f"low_wall_overlap:{best_wall_ov:.3f}<{cfg.struct_min_wall_overlap:.3f}"
+        elif best_conflict > float(cfg.struct_max_conflict_ratio):
+            refusal_reason = f"high_conflict_ratio:{best_conflict:.3f}>{cfg.struct_max_conflict_ratio:.3f}"
+        elif struct_sc < float(cfg.struct_min_score):
+            refusal_reason = f"low_structural_score:{struct_sc:.3f}<{cfg.struct_min_score:.3f}"
+
+        if refusal_reason:
+            return episode, AlignmentInfo(
+                status="unaligned",
+                method="structural_se2",
+                yaw_deg=best_yaw,
+                tx=best_tx,
+                tz=best_tz,
+                dy=best_dy,
+                inliers=best_obj_inl,
+                inlier_ratio=best_obj_ratio,
+                residual_m=best_res_m,
+                wall_overlap=best_wall_ov,
+                floor_overlap=best_floor_ov,
+                conflict_ratio=best_conflict,
+                reason=refusal_reason,
+            )
+
+        aligned_ep = self._apply_se2_dy_episode(episode, R_best, t_best, best_dy)
+        return aligned_ep, AlignmentInfo(
+            status="aligned",
+            method="structural_se2",
+            yaw_deg=best_yaw,
+            tx=best_tx,
+            tz=best_tz,
+            dy=best_dy,
+            inliers=best_obj_inl,
+            inlier_ratio=best_obj_ratio,
+            residual_m=best_res_m,
+            wall_overlap=best_wall_ov,
+            floor_overlap=best_floor_ov,
+            conflict_ratio=best_conflict,
+            reason="ok",
         )
 
     def _align_episode_frame(
@@ -487,20 +1087,43 @@ class DeepSleepConsolidator:
         episode: EpisodeData,
         existing: Optional[Sequence[ConsolidatedLandmark]] = None,
     ) -> Tuple[EpisodeData, AlignmentInfo]:
-        """Gravity-aligned SE(2)+dy alignment of an episode into memory landmark frame.
+        """Gravity-aligned SE(2)+dy alignment of an episode into memory frame.
 
-        Uses same-label pairwise distance-preservation voting + 2D Kabsch refinement
-        with CoMP-style safe refusal when geometrically consistent inliers are insufficient.
+        Prefers universal 2D wall+floor structural occupancy-grid SE(2)+dy alignment
+        when both memory and episode carry 2D structure; seamlessly falls back to
+        same-label landmark pairwise voting + 2D Kabsch refinement otherwise.
         """
         cfg = self.config
         if not cfg.enable_alignment:
-            return episode, AlignmentInfo(status="disabled", reason="alignment_disabled")
+            return episode, AlignmentInfo(status="disabled", method="none", reason="alignment_disabled")
 
-        mem = list(existing) if existing is not None else self.get_landmarks(space_id=int(episode.space_id))
+        space_id = int(episode.space_id)
+        mem = list(existing) if existing is not None else self.get_landmarks(space_id=space_id)
+        mem_struct = self.get_space_structure(space_id)
+        ep_wall, ep_floor, _ep_vs, ep_floor_y = _extract_episode_structure(episode)
+
+        if not mem and mem_struct is None:
+            return episode, AlignmentInfo(status="first_episode", method="none", reason="empty_memory")
+
+        min_walls = max(1, int(cfg.struct_min_wall_cells))
+        if (
+            mem_struct is not None
+            and len(mem_struct["wall_xz"]) >= min_walls
+            and len(ep_wall) >= min_walls
+        ):
+            return self._align_structural_se2(
+                episode=episode,
+                mem_struct=mem_struct,
+                ep_wall=ep_wall,
+                ep_floor=ep_floor,
+                ep_floor_y=ep_floor_y,
+                existing=mem,
+            )
+
         if not mem:
-            return episode, AlignmentInfo(status="first_episode", reason="empty_memory")
+            return episode, AlignmentInfo(status="first_episode", method="none", reason="empty_memory")
         if not episode.objects:
-            return episode, AlignmentInfo(status="unaligned", reason="empty_episode")
+            return episode, AlignmentInfo(status="unaligned", method="landmark_se2", reason="empty_episode")
 
         # Candidate same-label correspondences (mem_idx, ep_idx)
         cands: List[Tuple[int, int]] = []
@@ -514,6 +1137,7 @@ class DeepSleepConsolidator:
         if len(cands) < min_inliers:
             return episode, AlignmentInfo(
                 status="unaligned",
+                method="landmark_se2",
                 reason=f"insufficient_candidates:{len(cands)}<{min_inliers}",
             )
 
@@ -604,6 +1228,7 @@ class DeepSleepConsolidator:
         if best_tf is None or len(best_inliers) < min_inliers:
             return episode, AlignmentInfo(
                 status="unaligned",
+                method="landmark_se2",
                 inliers=len(best_inliers),
                 inlier_ratio=float(len(best_inliers) / denom),
                 residual_m=0.0 if not math.isfinite(best_rms) else float(best_rms),
@@ -624,12 +1249,13 @@ class DeepSleepConsolidator:
                 break
 
         inlier_ratio = float(len(best_inliers) / denom)
-        yaw_deg = float(math.degrees(math.atan2(float(R_ref[0, 1]), float(R_ref[0, 0]))))
+        yaw_deg = _yaw_deg_from_rot2(R_ref)
 
         # CoMP-style safe refusal gates
         if len(best_inliers) < min_inliers:
             return episode, AlignmentInfo(
                 status="unaligned",
+                method="landmark_se2",
                 yaw_deg=yaw_deg,
                 tx=float(t_ref[0]),
                 tz=float(t_ref[1]),
@@ -642,6 +1268,7 @@ class DeepSleepConsolidator:
         if inlier_ratio < float(cfg.align_min_inlier_ratio):
             return episode, AlignmentInfo(
                 status="unaligned",
+                method="landmark_se2",
                 yaw_deg=yaw_deg,
                 tx=float(t_ref[0]),
                 tz=float(t_ref[1]),
@@ -654,6 +1281,7 @@ class DeepSleepConsolidator:
         if not math.isfinite(best_rms) or best_rms > float(cfg.align_max_residual_m):
             return episode, AlignmentInfo(
                 status="unaligned",
+                method="landmark_se2",
                 yaw_deg=yaw_deg,
                 tx=float(t_ref[0]),
                 tz=float(t_ref[1]),
@@ -667,6 +1295,7 @@ class DeepSleepConsolidator:
         aligned_ep = self._apply_se2_dy_episode(episode, R_ref, t_ref, dy_ref)
         return aligned_ep, AlignmentInfo(
             status="aligned",
+            method="landmark_se2",
             yaw_deg=yaw_deg,
             tx=float(t_ref[0]),
             tz=float(t_ref[1]),
@@ -789,6 +1418,12 @@ class DeepSleepConsolidator:
         existing = self.get_landmarks(space_id=space_id)
         ep, align_info = self._align_episode_frame(episode, existing=existing)
         is_unaligned = align_info.status == "unaligned"
+
+        # Persist/merge 2D structural occupancy map ONLY when first episode, aligned, or alignment disabled
+        if not is_unaligned:
+            ep_w, ep_f, ep_vs, ep_fy = _extract_episode_structure(ep)
+            if len(ep_w) > 0 or len(ep_f) > 0:
+                self._merge_space_structure(space_id, ep_w, ep_f, ep_vs, ep_fy, ts)
 
         sigma_before = (
             float(np.mean([lm.sigma_m for lm in existing]))

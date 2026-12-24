@@ -1282,3 +1282,262 @@ def test_pose_6dof_world_floor_and_cam_h_consistency():
     assert math.isclose(1.85 * depth_focal_scale_factor(1449.1, 1842.5), 1.4549, abs_tol=1e-3)
     assert depth_focal_scale_factor(None, 1747.7) == 1.0
     assert depth_focal_scale_factor(1456.1, 100.0) == 1.0  # out-of-bounds guard
+
+
+# ------------------------------------------------------------------ 9. Structural 2D export & SE(2)+dy alignment
+
+
+def _make_rect_grid(
+    x0: float, x1: float, z0: float, z1: float, vs: float = 0.2, doorway: tuple | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate 2D (wall_xz, floor_xz) grid centers for a rectangular room with optional doorway gap."""
+    xs = np.round(np.arange(x0, x1 + 1e-9, vs), 3)
+    zs = np.round(np.arange(z0, z1 + 1e-9, vs), 3)
+    walls = []
+    floors = []
+    for x in xs:
+        for z in zs:
+            on_border = (
+                abs(x - x0) < 0.5 * vs
+                or abs(x - x1) < 0.5 * vs
+                or abs(z - z0) < 0.5 * vs
+                or abs(z - z1) < 0.5 * vs
+            )
+            in_door = False
+            if doorway is not None:
+                dx0, dx1, dz0, dz1 = doorway
+                in_door = (dx0 - 1e-6 <= x <= dx1 + 1e-6) and (dz0 - 1e-6 <= z <= dz1 + 1e-6)
+            if on_border and not in_door:
+                walls.append([x, z])
+            else:
+                floors.append([x, z])
+    return np.asarray(walls, dtype=np.float64), np.asarray(floors, dtype=np.float64)
+
+
+def test_structural_map_2d_layer_export_and_scene_graph():
+    smap = StructuralMap(voxel_size_m=0.20, min_hits=2, ground_y=-1.25)
+    cam = np.array([0.0, 0.0, 0.0])
+    pts = np.array(
+        [
+            [0.0, -1.25, 1.6],  # floor
+            [0.2, -1.24, 1.6],  # floor
+            [0.8, -0.40, 2.0],  # wall
+            [0.8, 0.20, 2.0],   # same wall column (should deduplicate in wall_xz)
+            [1.0, -0.40, 2.0],  # wall
+        ],
+        dtype=np.float64,
+    )
+    for _ in range(3):
+        smap.integrate_points(cam, pts, carve_free=True)
+
+    layers = smap.export_2d_layers()
+    assert math.isclose(layers["voxel_size_m"], 0.20)
+    assert math.isclose(layers["floor_y_world"], -1.25, abs_tol=1e-4)
+    assert len(layers["wall_xz"]) == 2
+    assert len(layers["floor_xz"]) >= 2
+
+    summ = smap.summary()
+    assert summ["wall_xz"] == layers["wall_xz"]
+    assert summ["floor_xz"] == layers["floor_xz"]
+    assert math.isclose(summ["floor_y_world"], -1.25, abs_tol=1e-4)
+
+    # Also verify UnifiedEyes.export_scene_graph()["structure"] carries these exact compact 2D fields
+    ue = UnifiedEyes(config=UnifiedEyesConfig(confirm_frames=1))
+    ue.structure = smap
+    sg = ue.export_scene_graph(space_id=3)
+    assert sg["structure"]["wall_xz"] == layers["wall_xz"]
+    assert sg["structure"]["floor_xz"] == layers["floor_xz"]
+    assert math.isclose(sg["structure"]["floor_y_world"], -1.25, abs_tol=1e-4)
+
+
+def test_deep_sleep_structural_se2_recovery_with_doorway_and_partial_overlap(tmp_path: Path):
+    rng = np.random.default_rng(11)
+    vs = 0.20
+    db_file = str(tmp_path / "struct_align.db")
+    conn = sqlite3.connect(db_file)
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig())
+
+    # Room (~3.4 x 3.4 m: x in [0, 3.4], z in [0, 3.4]) with an asymmetric doorway on z=0 (x in [0.4, 1.2])
+    room_w, room_f = _make_rect_grid(0.0, 3.4, 0.0, 3.4, vs=vs, doorway=(0.4, 1.2, -0.05, 0.05))
+    # Adjacent corridor entering the doorway (x in [0.2, 1.4], z in [-2.0, 0.0], open into doorway)
+    corr_w, corr_f = _make_rect_grid(0.2, 1.4, -2.0, 0.0, vs=vs, doorway=(0.4, 1.2, -0.05, 0.05))
+    v1_wall = np.vstack([room_w, corr_w])
+    v1_floor = np.vstack([room_f, corr_f])
+
+    floor_y_v1 = -1.25
+    table_gt = np.array([2.4, floor_y_v1 + 0.75, 2.5], dtype=np.float64)
+
+    ep1 = EpisodeData(
+        episode_id="struct_v1",
+        space_id=11,
+        timestamp=0.0,
+        objects=[EpisodeObject("table", table_gt.copy(), sigma_m=0.25)],
+        wall_xz=v1_wall,
+        floor_xz=v1_floor,
+        voxel_size_m=vs,
+        floor_y_world=floor_y_v1,
+    )
+    rep1 = ds.consolidate_episode(ep1)
+    assert rep1.alignment.status == "first_episode"
+    sigma_v1 = ds.get_landmarks(11)[0].sigma_m
+
+    # Visit 2: sees ONLY the room (partial overlap — no corridor!), in a rotated/shifted frame:
+    # p_mem = R(yaw_true) @ p_ep + t_true, y_mem = y_ep + dy_true
+    yaw_true_deg = 127.0
+    rad = math.radians(yaw_true_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    R_b2a = np.array([[c, s], [-s, c]], dtype=np.float64)
+    t_b2a = np.array([2.3, -1.7], dtype=np.float64)
+    dy_b2a = -0.42
+    floor_y_v2 = floor_y_v1 - dy_b2a
+
+    def to_v2_xz(pts_mem: np.ndarray, jitter: float = 0.03) -> np.ndarray:
+        pts_b = (pts_mem - t_b2a[None, :]) @ R_b2a
+        if jitter > 0.0:
+            pts_b = pts_b + rng.normal(0.0, jitter, size=pts_b.shape)
+        return pts_b
+
+    # Add realistic voxel noise + drop 10% of wall cells
+    keep_mask = rng.random(len(room_w)) > 0.10
+    v2_wall = to_v2_xz(room_w[keep_mask], jitter=0.04)
+    v2_floor = to_v2_xz(room_f, jitter=0.02)
+    table_v2_xz = to_v2_xz(table_gt[[0, 2]].reshape(1, 2), jitter=0.03)[0]
+    table_v2 = np.array([table_v2_xz[0], table_gt[1] - dy_b2a + 0.02, table_v2_xz[1]], dtype=np.float64)
+
+    ep2 = EpisodeData(
+        episode_id="struct_v2",
+        space_id=11,
+        timestamp=120.0,
+        objects=[EpisodeObject("table", table_v2, sigma_m=0.25)],
+        wall_xz=v2_wall,
+        floor_xz=v2_floor,
+        voxel_size_m=vs,
+        floor_y_world=floor_y_v2,
+    )
+    rep2 = ds.consolidate_episode(ep2)
+    al = rep2.alignment
+
+    assert al.status == "aligned"
+    assert al.method == "structural_se2"
+    yaw_err = abs(((al.yaw_deg - yaw_true_deg + 180.0) % 360.0) - 180.0)
+    assert yaw_err <= 3.0, f"yaw_deg={al.yaw_deg}, expected={yaw_true_deg}"
+    assert abs(al.tx - t_b2a[0]) < 0.25
+    assert abs(al.tz - t_b2a[1]) < 0.25
+    assert abs(al.dy - dy_b2a) < 0.05
+    assert al.wall_overlap >= 0.70
+    assert al.conflict_ratio <= 0.10
+
+    # Single confirmed object merged cleanly, sigma tightened, zero false moves
+    assert rep2.merged_count >= 1
+    assert not any(a["kind"] == "MOVED_LANDMARK" for a in rep2.preserved_anomalies)
+    lms = ds.get_landmarks(11)
+    assert len(lms) == 1
+    assert lms[0].sigma_m < sigma_v1
+
+    # Verify external visualizer rotation formula matches _apply_se2_dy_episode identically
+    yr = math.radians(al.yaw_deg)
+    R_ext = np.array([[math.cos(yr), math.sin(yr)], [-math.sin(yr), math.cos(yr)]], dtype=np.float64)
+    t_ext = np.array([al.tx, al.tz], dtype=np.float64)
+    ep2_applied = DeepSleepConsolidator._apply_se2_dy_episode(ep2, R_ext, t_ext, al.dy)
+    ext_table_xz = R_ext @ table_v2[[0, 2]] + t_ext
+    assert np.allclose(ep2_applied.objects[0].xyz[[0, 2]], ext_table_xz, atol=1e-9)
+    assert math.isclose(ep2_applied.objects[0].xyz[1], table_v2[1] + al.dy, abs_tol=1e-9)
+
+    # Verify persistent 2D structure survives SQLite reopen
+    conn.close()
+    conn2 = sqlite3.connect(db_file)
+    try:
+        ds2 = DeepSleepConsolidator(conn2)
+        st = ds2.get_space_structure(11)
+        assert st is not None
+        assert len(st["wall_xz"]) >= len(room_w)
+        assert len(st["floor_xz"]) >= len(room_f)
+        assert math.isclose(st["floor_y_world"], floor_y_v1, abs_tol=1e-4)
+    finally:
+        conn2.close()
+
+
+def test_deep_sleep_structural_se2_safe_refusal_different_rooms():
+    vs = 0.20
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig())
+
+    # Room A: narrow 1.8 x 6.0 m hallway with an internal partition wall
+    hall_w, hall_f = _make_rect_grid(0.0, 1.8, 0.0, 6.0, vs=vs)
+    cross_x = np.arange(0.2, 1.2 + 1e-9, vs)
+    cross_w = np.stack([cross_x, np.full_like(cross_x, 3.0)], axis=1)
+    hall_w = np.vstack([hall_w, cross_w])
+
+    ep_a = EpisodeData(
+        episode_id="hallway_a",
+        space_id=21,
+        timestamp=0.0,
+        observed_bounds=([-1.0, -2.0, -1.0], [3.0, 2.0, 7.0]),
+        objects=[
+            EpisodeObject("chair", np.array([0.8, -0.6, 1.2]), sigma_m=0.25),
+            EpisodeObject("lamp", np.array([1.2, 0.2, 4.8]), sigma_m=0.25),
+        ],
+        wall_xz=hall_w,
+        floor_xz=hall_f,
+        voxel_size_m=vs,
+        floor_y_world=-1.2,
+    )
+    ds.consolidate_episode(ep_a)
+    st_before = ds.get_space_structure(21)
+    assert st_before is not None
+    n_wall_before = len(st_before["wall_xz"])
+    n_floor_before = len(st_before["floor_xz"])
+
+    # Room B: wide 4.6 x 4.6 m L-shaped room (geometrically incompatible with narrow hallway)
+    xs = np.round(np.arange(0.0, 4.6 + 1e-9, vs), 3)
+    zs = np.round(np.arange(0.0, 4.6 + 1e-9, vs), 3)
+    l_walls = []
+    l_floors = []
+    for x in xs:
+        for z in zs:
+            # Cut out top-right quadrant (x > 2.4 and z > 2.4) to form an L-shape
+            if x > 2.4 + 1e-6 and z > 2.4 + 1e-6:
+                continue
+            on_outer = (
+                abs(x - 0.0) < 0.5 * vs
+                or abs(z - 0.0) < 0.5 * vs
+                or (abs(x - 4.6) < 0.5 * vs and z <= 2.4 + 1e-6)
+                or (abs(z - 4.6) < 0.5 * vs and x <= 2.4 + 1e-6)
+                or (abs(x - 2.4) < 0.5 * vs and z >= 2.4 - 1e-6)
+                or (abs(z - 2.4) < 0.5 * vs and x >= 2.4 - 1e-6)
+            )
+            if on_outer:
+                l_walls.append([x, z])
+            else:
+                l_floors.append([x, z])
+
+    ep_b = EpisodeData(
+        episode_id="l_room_b",
+        space_id=21,
+        timestamp=60.0,
+        observed_bounds=([-1.0, -2.0, -1.0], [6.0, 2.0, 6.0]),
+        objects=[
+            EpisodeObject("chair", np.array([3.6, -0.6, 1.0]), sigma_m=0.25),
+            EpisodeObject("lamp", np.array([1.0, 0.2, 3.8]), sigma_m=0.25),
+        ],
+        wall_xz=np.asarray(l_walls, dtype=np.float64),
+        floor_xz=np.asarray(l_floors, dtype=np.float64),
+        voxel_size_m=vs,
+        floor_y_world=-1.2,
+    )
+    rep_b = ds.consolidate_episode(ep_b)
+
+    assert rep_b.alignment.status == "unaligned"
+    assert rep_b.alignment.method == "structural_se2"
+    assert rep_b.alignment.reason != ""
+    assert rep_b.merged_count == 0
+    assert rep_b.pruned_noise == 0
+    assert not any(a["kind"] == "MOVED_LANDMARK" for a in rep_b.preserved_anomalies)
+    assert not any(a["kind"] == "MISSING_LANDMARK" for a in rep_b.preserved_anomalies)
+
+    # Memory structure must NOT be corrupted by rejected room B
+    st_after = ds.get_space_structure(21)
+    assert st_after is not None
+    assert len(st_after["wall_xz"]) == n_wall_before
+    assert len(st_after["floor_xz"]) == n_floor_before
+    conn.close()
