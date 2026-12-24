@@ -32,7 +32,14 @@ from hvwe.eyes import (
     resolve_focal_length_px,
     resolve_geometry_mode,
 )
-from hvwe.pose_io import PoseSample, convert_pose_to_hvwe
+from hvwe.pose_io import (
+    PoseSample,
+    _rotmat_to_quat_xyzw,
+    convert_pose_to_hvwe,
+    detect_upright_rotation_cw_deg,
+    rotate_intrinsics,
+    rotate_pose_track_upright,
+)
 from hvwe.sdk import RightHemisphere
 from hvwe.world_map import StructuralMap
 
@@ -365,6 +372,244 @@ def test_load_poses_json_csv_and_tum(tmp_path: Path):
     assert len(tr_t.poses) == 2
     assert np.allclose(tr_t.poses[1].t_c2w, [2.0, 0.0, 3.0], atol=1e-6)
     assert math.isclose(float(np.linalg.det(tr_t.poses[1].R_c2w)), 1.0, abs_tol=1e-9)
+
+
+def _rot_x(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rot_z(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def test_upright_rotation_detection_and_guards():
+    def _track_with_cam_up(u_c_target: np.ndarray) -> PoseTrack:
+        # Construct R_c2w in SO(3) whose row 1 (world-up in camera frame) equals u_c_target
+        u = np.asarray(u_c_target, dtype=np.float64)
+        u = u / float(np.linalg.norm(u))
+        ref = np.array([0.0, 0.0, 1.0]) if abs(u[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        r0 = np.cross(u, ref)
+        r0 /= float(np.linalg.norm(r0))
+        r2 = np.cross(r0, u)
+        r2 /= float(np.linalg.norm(r2))
+        R_c2w = np.vstack([r0, u, r2])
+        assert math.isclose(float(np.linalg.det(R_c2w)), 1.0, abs_tol=1e-9)
+        return PoseTrack([PoseSample(0.0, R_c2w, np.zeros(3)), PoseSample(0.1, _rot_y(35.0) @ R_c2w, np.zeros(3))])
+
+    # Normal upright (0° and mild roll 18°) -> 0
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([0.0, 1.0, 0.0])) == 0
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([math.sin(math.radians(18.0)), math.cos(math.radians(18.0)), 0.0])) == 0
+
+    # Floor on right (+u), ceiling/world-up on left (-u) -> 90° CW
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([-0.966, 0.05, -0.25])) == 90
+
+    # Ceiling/world-up on right (+u), floor on left (-u) -> 270° CW (90° CCW)
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([0.98, -0.05, -0.15])) == 270
+
+    # Upside-down: ceiling at bottom (+v / -Y_c) -> 180°
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([0.05, -0.98, -0.15])) == 180
+
+    # Straight-down / straight-up guard (hypot(ux, uy) < 0.35) -> 0
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([-0.20, 0.0, 0.98])) == 0
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([0.0, -0.15, -0.988])) == 0
+
+    # Ambiguous 45° tilt (outside +-35° of 0/90/180/270) -> 0
+    assert detect_upright_rotation_cw_deg(_track_with_cam_up([-math.sqrt(0.5), math.sqrt(0.5), 0.0])) == 0
+
+
+def test_rotate_intrinsics_and_exact_3d_ray_invariance():
+    # Asymmetric intrinsics on 1920x1440 (non-square, fx != fy, off-center cx/cy)
+    intr = CameraIntrinsics(fx=1445.91, fy=1452.30, cx=963.32, cy=717.30, width=1920, height=1440)
+
+    # Check exact swapped intrinsics for 90, 180, 270
+    i90 = rotate_intrinsics(intr, 90)
+    assert (i90.width, i90.height) == (1440, 1920)
+    assert math.isclose(i90.fx, intr.fy) and math.isclose(i90.fy, intr.fx)
+    assert math.isclose(i90.cx, (1440 - 1) - 717.30) and math.isclose(i90.cy, 963.32)
+
+    i270 = rotate_intrinsics(intr, 270)
+    assert (i270.width, i270.height) == (1440, 1920)
+    assert math.isclose(i270.fx, intr.fy) and math.isclose(i270.fy, intr.fx)
+    assert math.isclose(i270.cx, 717.30) and math.isclose(i270.cy, (1920 - 1) - 963.32)
+
+    i180 = rotate_intrinsics(intr, 180)
+    assert (i180.width, i180.height) == (1920, 1440)
+    assert math.isclose(i180.fx, intr.fx) and math.isclose(i180.fy, intr.fy)
+    assert math.isclose(i180.cx, (1920 - 1) - 963.32) and math.isclose(i180.cy, (1440 - 1) - 717.30)
+
+    # Arbitrary 3D camera pose (yaw + pitch + roll=-90° -> ceiling on left -u, floor on right +u)
+    R_raw = _rot_y(37.0) @ _rot_x(-14.0) @ _rot_z(-90.0)
+    intr_f1 = CameraIntrinsics(fx=1460.0, fy=1465.0, cx=961.0, cy=719.0, width=1920, height=1440)
+    track = PoseTrack(
+        poses=[PoseSample(0.0, R_raw, np.array([1.2, 1.5, -0.8]))],
+        intrinsics=intr,
+        frame_timestamps=[0.0, 0.1],
+        frame_intrinsics=[intr, intr_f1],
+        source_format="test",
+        pose_mode="pose_6dof",
+    )
+
+    # Raw pixels (u, v) and their exact cv2.rotate mappings
+    pixels = [(0.0, 0.0), (1919.0, 0.0), (320.5, 1100.25), (1540.0, 412.75), (963.32, 717.30)]
+
+    def _rot_pixel(u: float, v: float, W: int, H: int, deg: int):
+        if deg == 0:
+            return u, v
+        if deg == 90:
+            return (H - 1.0) - v, u
+        if deg == 180:
+            return (W - 1.0) - u, (H - 1.0) - v
+        if deg == 270:
+            return v, (W - 1.0) - u
+        raise AssertionError(deg)
+
+    def _world_ray(u: float, v: float, K: CameraIntrinsics, R_c2w: np.ndarray) -> np.ndarray:
+        d_c = np.array([(u - K.cx) / K.fx, (K.cy - v) / K.fy, 1.0], dtype=np.float64)
+        d_w = R_c2w @ d_c
+        return d_w / float(np.linalg.norm(d_w))
+
+    for deg in (0, 90, 180, 270):
+        rtrack = rotate_pose_track_upright(track, deg)
+        R_rot = rtrack.poses[0].R_c2w
+        assert math.isclose(float(np.linalg.det(R_rot)), 1.0, abs_tol=1e-9)
+        assert np.allclose(R_rot.T @ R_rot, np.eye(3), atol=1e-9)
+        assert np.allclose(rtrack.poses[0].t_c2w, track.poses[0].t_c2w, atol=1e-9)
+
+        K_rot = rtrack.intrinsics_for_frame(0)
+        K_rot_f1 = rtrack.intrinsics_for_frame(1)
+        assert K_rot is not None and K_rot_f1 is not None
+        assert K_rot_f1.width == K_rot.width and K_rot_f1.height == K_rot.height
+
+        for u, v in pixels:
+            u2, v2 = _rot_pixel(u, v, intr.width, intr.height, deg)
+            ray_orig = _world_ray(u, v, intr, R_raw)
+            ray_rot = _world_ray(u2, v2, K_rot, R_rot)
+            assert np.allclose(ray_rot, ray_orig, atol=1e-6)
+
+    # Rotating a 90° sideways track upright makes detect_upright_rotation_cw_deg return 0
+    assert detect_upright_rotation_cw_deg(track) == 90
+    upright_track = rotate_pose_track_upright(track, 90)
+    assert detect_upright_rotation_cw_deg(upright_track) == 0
+
+
+def test_load_poses_spectacular_ai_vio_6dof_and_frame_metadata(tmp_path: Path):
+    """Spectacular Rec directory with calibration.json + data.jsonl + vio_poses.jsonl:
+    prefers 6-DoF VIO poses, preserves frame_timestamps & per-frame intrinsics,
+    and handles both IMU-frame and camera-frame VIO JSONL schemas identically.
+    """
+    rec_dir = tmp_path / "spectacular_vio_session"
+    rec_dir.mkdir()
+
+    # Real iPhone 16 imuToCamera rotation + small non-zero lever arm
+    R_i2c = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    t_i2c = np.array([0.02, -0.01, 0.005], dtype=np.float64)
+    T_i2c = np.eye(4, dtype=np.float64)
+    T_i2c[:3, :3] = R_i2c
+    T_i2c[:3, 3] = t_i2c
+
+    calib = {
+        "cameras": [
+            {
+                "focalLengthX": 1445.91,
+                "focalLengthY": 1445.91,
+                "principalPointX": 963.32,
+                "principalPointY": 717.30,
+                "imageWidth": 1920,
+                "imageHeight": 1440,
+                "imuToCamera": T_i2c.tolist(),
+            }
+        ]
+    }
+    (rec_dir / "calibration.json").write_text(json.dumps(calib), encoding="utf-8")
+
+    t_base = 5000.0
+    # data.jsonl has raw IMU + out-of-order frame timestamps & per-frame autofocus calibration
+    data_lines = [
+        {"time": t_base + 0.0, "sensor": {"type": "gyroscope", "values": [0.0, 0.0, 0.0]}},
+        {"time": t_base + 0.0, "sensor": {"type": "accelerometer", "values": [0.0, 9.81, 0.0]}},
+        {
+            "time": t_base + 0.2,
+            "number": 1,
+            "frames": [{"cameraInd": 0, "calibration": {"focalLengthX": 1455.0, "focalLengthY": 1455.0, "principalPointX": 963.0, "principalPointY": 717.0}}],
+        },
+        {
+            "time": t_base + 0.0,
+            "number": 0,
+            "frames": [{"cameraInd": 0, "calibration": {"focalLengthX": 1445.91, "focalLengthY": 1445.91, "principalPointX": 963.32, "principalPointY": 717.30}}],
+        },
+        {
+            "time": t_base + 0.4,
+            "number": 2,
+            "frames": [{"cameraInd": 0, "calibration": {"focalLengthX": 1462.0, "focalLengthY": 1462.0, "principalPointX": 962.5, "principalPointY": 717.5}}],
+        },
+    ]
+    (rec_dir / "data.jsonl").write_text("\n".join(json.dumps(x) for x in data_lines), encoding="utf-8")
+
+    # Ground-truth ENU IMU-to-world pose -> corresponding OpenCV RDF camera-to-world pose
+    # IMU held upright in portrait facing North: R_i2w = I_3 in ENU? Let's use a general SO(3) rotation!
+    R_i2w = _rot_z(25.0) @ _rot_x(10.0)
+    t_i2w = np.array([1.0, 2.0, 1.5], dtype=np.float64)
+    q_i2w = _rotmat_to_quat_xyzw(R_i2w)
+    q_i2w_d = {"x": float(q_i2w[0]), "y": float(q_i2w[1]), "z": float(q_i2w[2]), "w": float(q_i2w[3])}
+    p_i2w_d = {"x": float(t_i2w[0]), "y": float(t_i2w[1]), "z": float(t_i2w[2])}
+
+    R_c2w_enu = R_i2w @ R_i2c.T
+    t_c2w_enu = t_i2w - R_c2w_enu @ t_i2c
+    q_c2w = _rotmat_to_quat_xyzw(R_c2w_enu)
+    q_c2w_d = {"x": float(q_c2w[0]), "y": float(q_c2w[1]), "z": float(q_c2w[2]), "w": float(q_c2w[3])}
+    p_c2w_d = {"x": float(t_c2w_enu[0]), "y": float(t_c2w_enu[1]), "z": float(t_c2w_enu[2])}
+    T_c2w_4x4 = np.eye(4, dtype=np.float64)
+    T_c2w_4x4[:3, :3] = R_c2w_enu
+    T_c2w_4x4[:3, 3] = t_c2w_enu
+
+    # All 5 VIO schemas representing the EXACT same physical camera pose at t = 0.0 .. 0.4
+    vio_lines = [
+        {"time": t_base + 0.0, "position": p_i2w_d, "orientation": q_i2w_d},  # flat IMU-frame
+        {"time": t_base + 0.1, "pose": {"position": p_i2w_d, "orientation": q_i2w_d}, "frame": "imu"},  # nested IMU-frame
+        {"time": t_base + 0.2, "frame": "camera", "position": p_c2w_d, "orientation": q_c2w_d},  # explicit camera-frame
+        {"time": t_base + 0.3, "cameraPose": {"position": p_c2w_d, "orientation": q_c2w_d}},  # cameraPose dict
+        {"time": t_base + 0.4, "cameraToWorld": T_c2w_4x4.tolist()},  # 4x4 cameraToWorld
+    ]
+    vio_path = rec_dir / "vio_poses.jsonl"
+    vio_path.write_text("\n".join(json.dumps(x) for x in vio_lines), encoding="utf-8")
+
+    # 1. Load directory -> auto-prefers vio_poses.jsonl over raw IMU in data.jsonl
+    track_dir = load_poses(rec_dir)
+    assert track_dir.pose_mode == "pose_6dof"
+    assert track_dir.source_format == "spectacular_ai_vio"
+    assert len(track_dir.poses) == 5
+    assert track_dir.frame_timestamps is not None
+    assert np.allclose(track_dir.frame_timestamps, [0.0, 0.2, 0.4], atol=1e-6)
+
+    # Per-frame autofocus intrinsics preserved from data.jsonl + calibration.json
+    fi0 = track_dir.intrinsics_for_frame(0)
+    fi1 = track_dir.intrinsics_for_frame(1)
+    fi2 = track_dir.intrinsics_for_frame(2)
+    assert fi0 is not None and math.isclose(fi0.fx, 1445.91, abs_tol=1e-4)
+    assert fi1 is not None and math.isclose(fi1.fx, 1455.0, abs_tol=1e-4)
+    assert fi2 is not None and math.isclose(fi2.fx, 1462.0, abs_tol=1e-4)
+
+    # Every schema (IMU-frame and camera-frame) yields the exact same HVWE camera pose
+    R_ref, t_ref = convert_pose_to_hvwe(R_c2w_enu, t_c2w_enu, "enu", "opencv_rdf")
+    for ps in track_dir.poses:
+        assert math.isclose(float(np.linalg.det(ps.R_c2w)), 1.0, abs_tol=1e-9)
+        assert np.allclose(ps.R_c2w, R_ref, atol=1e-6)
+        assert np.allclose(ps.t_c2w, t_ref, atol=1e-6)
+
+    # 2. Passing vio_poses.jsonl directly also discovers sibling calibration.json + data.jsonl
+    track_file = load_poses(vio_path)
+    assert track_file.pose_mode == "pose_6dof"
+    assert track_file.source_format == "spectacular_ai_vio"
+    assert track_file.frame_timestamps is not None
+    assert np.allclose(track_file.frame_timestamps, [0.0, 0.2, 0.4], atol=1e-6)
+    assert track_file.intrinsics_for_frame(1) is not None
+    assert math.isclose(track_file.intrinsics_for_frame(1).fx, 1455.0, abs_tol=1e-4)
+    assert np.allclose(track_file.poses[0].R_c2w, R_ref, atol=1e-6)
+    assert np.allclose(track_file.poses[0].t_c2w, t_ref, atol=1e-6)
 
 
 # ------------------------------------------------------------------ 2. StructuralMap ground_y

@@ -1,10 +1,22 @@
 """Pure-NumPy external 6-DoF camera pose & intrinsics I/O for HVWE.
 
-Supports Spectacular Rec (`data.jsonl` / `vio_output.jsonl` + `calibration.json`),
-universal `poses.json`, header-driven CSV (`poses.csv`), and TUM RGB-D `.txt`.
+Supports Spectacular Rec (`data.jsonl` + `calibration.json`), SpectacularAI VIO
+6-DoF output (`vio_poses.jsonl` / `poses.jsonl` / `vio_output.jsonl` + sibling
+`calibration.json` & `data.jsonl`), universal `poses.json`, header-driven CSV
+(`poses.csv`), and TUM RGB-D `.txt`.
 Converts arbitrary world/camera conventions into HVWE's native frame:
   - World (`hvwe_yup`): +X right, +Y up, +Z forward
   - Camera (`hvwe_ruf`): +X right, +Y up, +Z forward
+
+Expected SpectacularAI VIO JSONL line schemas (ENU Z-up world):
+  1. IMU-to-world (default when `frame` is omitted or `"imu"`, as from `output.asJson()`):
+     - `{"time": t, "position": {"x":..,"y":..,"z":..}, "orientation": {"w":..,"x":..,"y":..,"z":..}}`
+     - `{"time": t, "pose": {"position": ..., "orientation": ...}}`
+     Converted to camera-to-world using `imuToCamera` from `calibration.json`.
+  2. Camera-to-world (OpenCV RDF camera frame, no `imuToCamera` applied):
+     - `{"time": t, "frame": "camera", "position": ..., "orientation": ...}`
+     - `{"time": t, "cameraPose": {"position": ..., "orientation": ...}}` (or `"camera_pose"`)
+     - `{"time": t, "cameraToWorld": [[...4x4...]]}` (or `"camera_to_world"`)
 """
 from __future__ import annotations
 
@@ -256,6 +268,189 @@ def convert_pose_to_hvwe(
             R_hvwe = U @ Vt
 
     return R_hvwe, t_hvwe
+
+
+_VALID_ROT_CW_DEGS = (0, 90, 180, 270)
+
+
+def _inplane_cam_rot_hvwe(rot_cw_deg: int) -> np.ndarray:
+    """Return exact 3x3 proper rotation R_rot in HVWE camera frame (hvwe_ruf)
+    corresponding to a clockwise image rotation by `rot_cw_deg` in {0, 90, 180, 270}.
+
+    Satisfies: d_c'(u', v') = R_rot @ d_c(u, v) and det(R_rot) == +1.0.
+    Therefore post-multiplying R_c2w' = R_c2w @ R_rot.T keeps every 3D world ray invariant:
+      R_c2w' @ d_c'(u', v') == R_c2w @ d_c(u, v).
+    """
+    rot = int(rot_cw_deg) % 360
+    if rot == 0:
+        return np.eye(3, dtype=np.float64)
+    if rot == 90:
+        return np.array(
+            [
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+    if rot == 180:
+        return np.array(
+            [
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+    if rot == 270:
+        return np.array(
+            [
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+    raise ValueError(f"rot_cw_deg must be one of {_VALID_ROT_CW_DEGS}, got {rot_cw_deg!r}")
+
+
+def rotate_intrinsics(intr: CameraIntrinsics, rot_cw_deg: int) -> CameraIntrinsics:
+    """Transform pinhole CameraIntrinsics for a discrete clockwise image rotation in {0, 90, 180, 270}.
+
+    Matches OpenCV `cv2.rotate`:
+      - 90 CW:  (u', v') = (H - 1 - v, u)     -> W'=H, H'=W, fx'=fy, fy'=fx, cx'=(H-1)-cy, cy'=cx
+      - 270 CW: (u', v') = (v, W - 1 - u)     -> W'=H, H'=W, fx'=fy, fy'=fx, cx'=cy,       cy'=(W-1)-cx
+      - 180:    (u', v') = (W - 1 - u, H-1-v) -> W'=W, H'=H, fx'=fx, fy'=fy, cx'=(W-1)-cx, cy'=(H-1)-cy
+    """
+    rot = int(rot_cw_deg) % 360
+    if rot not in _VALID_ROT_CW_DEGS:
+        raise ValueError(f"rot_cw_deg must be one of {_VALID_ROT_CW_DEGS}, got {rot_cw_deg!r}")
+    w = int(intr.width)
+    h = int(intr.height)
+    dist = list(intr.distortion) if intr.distortion is not None else None
+    if rot == 0:
+        return CameraIntrinsics(
+            fx=float(intr.fx),
+            fy=float(intr.fy),
+            cx=float(intr.cx),
+            cy=float(intr.cy),
+            width=w,
+            height=h,
+            distortion=dist,
+            source=intr.source,
+        )
+    if rot == 90:
+        return CameraIntrinsics(
+            fx=float(intr.fy),
+            fy=float(intr.fx),
+            cx=float(h - 1) - float(intr.cy),
+            cy=float(intr.cx),
+            width=h,
+            height=w,
+            distortion=dist,
+            source=intr.source,
+        )
+    if rot == 270:
+        return CameraIntrinsics(
+            fx=float(intr.fy),
+            fy=float(intr.fx),
+            cx=float(intr.cy),
+            cy=float(w - 1) - float(intr.cx),
+            width=h,
+            height=w,
+            distortion=dist,
+            source=intr.source,
+        )
+    return CameraIntrinsics(
+        fx=float(intr.fx),
+        fy=float(intr.fy),
+        cx=float(w - 1) - float(intr.cx),
+        cy=float(h - 1) - float(intr.cy),
+        width=w,
+        height=h,
+        distortion=dist,
+        source=intr.source,
+    )
+
+
+def detect_upright_rotation_cw_deg(
+    pose_track: PoseTrack,
+    *,
+    min_xy_norm: float = 0.35,
+    max_deviation_deg: float = 35.0,
+) -> int:
+    """Detect discrete clockwise image rotation in {0, 90, 180, 270} needed to make frames upright.
+
+    Uses the median world-up vector expressed in HVWE camera coordinates (`hvwe_ruf`, where
+    +X is right, +Y is top/-v, +Z is forward):
+      u_c = R_c2w.T @ [0, 1, 0]^T = R_c2w[1, :]
+
+    If ceiling/world-up is on the left (-X_c, floor on right +X_c), returns 90 (90° CW moves
+    left to top). Returns 0 when the in-plane gravity projection is weak (`hypot(ux, uy) < min_xy_norm`,
+    e.g. camera pointing straight down/up) or not clearly within `max_deviation_deg` of 90/180/270.
+    """
+    if pose_track is None or not pose_track.poses:
+        return 0
+    valid = [p for p in pose_track.poses if p.tracking_ok]
+    samples = valid if valid else pose_track.poses
+    up_vecs = np.asarray([p.R_c2w[1, :] for p in samples], dtype=np.float64)
+    if up_vecs.ndim != 2 or up_vecs.shape[1] != 3 or len(up_vecs) == 0:
+        return 0
+    u_med = np.median(up_vecs, axis=0)
+    if not np.all(np.isfinite(u_med)):
+        return 0
+    ux, uy = float(u_med[0]), float(u_med[1])
+    if math.hypot(ux, uy) < float(min_xy_norm):
+        return 0
+
+    # Angle of CW image rotation needed to align (ux, uy) with (0, +1) (top of image):
+    #   (0, +1) -> 0°, (-1, 0) -> 90°, (0, -1) -> 180°, (+1, 0) -> 270°
+    angle_cw = math.degrees(math.atan2(-ux, uy)) % 360.0
+    tol = float(max_deviation_deg)
+    for target in (90, 180, 270):
+        diff = abs(((angle_cw - float(target) + 180.0) % 360.0) - 180.0)
+        if diff <= tol:
+            return target
+    return 0
+
+
+def rotate_pose_track_upright(pose_track: PoseTrack, rot_cw_deg: int) -> PoseTrack:
+    """Return a new PoseTrack whose poses and intrinsics match frames rotated by `rot_cw_deg` CW."""
+    rot = int(rot_cw_deg) % 360
+    if rot not in _VALID_ROT_CW_DEGS:
+        raise ValueError(f"rot_cw_deg must be one of {_VALID_ROT_CW_DEGS}, got {rot_cw_deg!r}")
+    R_rot_T = _inplane_cam_rot_hvwe(rot).T
+    new_poses = [
+        PoseSample(
+            timestamp=ps.timestamp,
+            R_c2w=(ps.R_c2w @ R_rot_T) if rot != 0 else ps.R_c2w.copy(),
+            t_c2w=ps.t_c2w.copy(),
+            cov_pos=ps.cov_pos.copy() if ps.cov_pos is not None else None,
+            tracking_ok=ps.tracking_ok,
+        )
+        for ps in pose_track.poses
+    ]
+    new_intr = (
+        rotate_intrinsics(pose_track.intrinsics, rot)
+        if pose_track.intrinsics is not None
+        else None
+    )
+    new_frame_intrs: Optional[List[Optional[CameraIntrinsics]]] = None
+    if pose_track.frame_intrinsics is not None:
+        new_frame_intrs = [
+            rotate_intrinsics(fi, rot) if fi is not None else None
+            for fi in pose_track.frame_intrinsics
+        ]
+    return PoseTrack(
+        poses=new_poses,
+        intrinsics=new_intr,
+        frame_timestamps=list(pose_track.frame_timestamps)
+        if pose_track.frame_timestamps is not None
+        else None,
+        source_format=pose_track.source_format,
+        pose_mode=pose_track.pose_mode,
+        frame_intrinsics=new_frame_intrs,
+    )
 
 
 class PoseTrack:
@@ -651,51 +846,348 @@ def _integrate_spectacular_imu(
     return poses
 
 
+_SPECTACULAR_VIO_FILENAMES: Tuple[str, ...] = (
+    "vio_poses.jsonl",
+    "poses.jsonl",
+    "vio_output.jsonl",
+)
+
+
+def _load_spectacular_calibration(
+    calib_path: Path,
+) -> Tuple[Optional[CameraIntrinsics], np.ndarray, np.ndarray]:
+    """Load intrinsics and 4x4 imuToCamera (R_imu_to_cam, t_imu_to_cam) from calibration.json."""
+    intrinsics: Optional[CameraIntrinsics] = None
+    R_imu_to_cam = np.eye(3, dtype=np.float64)
+    t_imu_to_cam = np.zeros(3, dtype=np.float64)
+    if not calib_path.exists():
+        return intrinsics, R_imu_to_cam, t_imu_to_cam
+
+    with calib_path.open("r", encoding="utf-8") as fh:
+        calib = json.load(fh)
+    cams = calib.get("cameras") if isinstance(calib, dict) else None
+    cam0 = cams[0] if isinstance(cams, list) and cams and isinstance(cams[0], dict) else None
+    target = cam0 if cam0 is not None else (calib if isinstance(calib, dict) else None)
+    if target is not None:
+        intrinsics = _parse_intrinsics_dict(target, source="spectacular_rec")
+        if "imuToCamera" in target and target["imuToCamera"] is not None:
+            T_i2c = np.asarray(target["imuToCamera"], dtype=np.float64).reshape(4, 4)
+            R_imu_to_cam = T_i2c[:3, :3]
+            t_imu_to_cam = T_i2c[:3, 3]
+    return intrinsics, R_imu_to_cam, t_imu_to_cam
+
+
+def _extract_rt_from_obj(obj: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Extract (R_3x3, t_3) from a 4x4 matrix or pose dictionary."""
+    if isinstance(obj, (list, tuple)):
+        arr = np.asarray(obj, dtype=np.float64)
+        if arr.size == 16:
+            T = arr.reshape(4, 4)
+            return T[:3, :3], T[:3, 3]
+        return None, None
+    if not isinstance(obj, dict):
+        return None, None
+
+    for mat_key in ("cameraToWorld", "camera_to_world", "T_4x4"):
+        if mat_key in obj and obj[mat_key] is not None:
+            T = np.asarray(obj[mat_key], dtype=np.float64).reshape(4, 4)
+            return T[:3, :3], T[:3, 3]
+
+    if "pose" in obj and obj["pose"] is not None:
+        r_sub, t_sub = _extract_rt_from_obj(obj["pose"])
+        if r_sub is not None and t_sub is not None:
+            return r_sub, t_sub
+
+    R_src: Optional[np.ndarray] = None
+    t_src: Optional[np.ndarray] = None
+    if "R_3x3" in obj and obj["R_3x3"] is not None:
+        R_src = np.asarray(obj["R_3x3"], dtype=np.float64).reshape(3, 3)
+    elif "quat_xyzw" in obj and obj["quat_xyzw"] is not None:
+        R_src = _quat_xyzw_to_rotmat(_parse_quat_xyzw(obj["quat_xyzw"]))
+    elif "quat_wxyz" in obj and obj["quat_wxyz"] is not None:
+        qw, qx, qy, qz = [float(v) for v in obj["quat_wxyz"]]
+        R_src = _quat_xyzw_to_rotmat([qx, qy, qz, qw])
+    elif "orientation" in obj and obj["orientation"] is not None:
+        R_src = _quat_xyzw_to_rotmat(_parse_quat_xyzw(obj["orientation"]))
+
+    for t_key in ("t_xyz", "xyz", "position", "translation"):
+        if t_key in obj and obj[t_key] is not None:
+            t_src = _parse_xyz(obj[t_key])
+            break
+
+    return R_src, t_src
+
+
+def _parse_spectacular_vio_entry(
+    rec: Dict[str, Any],
+    world_conv: str,
+    cam_conv: str,
+    R_imu_to_cam: np.ndarray,
+    t_imu_to_cam: np.ndarray,
+    *,
+    default_frame: str = "imu",
+) -> Optional[PoseSample]:
+    """Parse one SpectacularAI VIO JSONL record into an HVWE PoseSample.
+
+    Supports:
+      - IMU-to-world: `{"time": t, "position": {...}, "orientation": {...}}` or nested `"pose"`
+        (converted to camera-to-world via `imuToCamera` from `calibration.json`).
+      - Camera-to-world: `"cameraPose"`, `"camera_pose"`, `"cameraToWorld"`, `"camera_to_world"`,
+        or `"frame": "camera"` (already in OpenCV RDF camera frame, no `imuToCamera` applied).
+    """
+    ts = rec.get("timestamp", rec.get("time", rec.get("t")))
+    if ts is None:
+        for nest_key in ("cameraPose", "camera_pose", "pose"):
+            nest = rec.get(nest_key)
+            if isinstance(nest, dict):
+                ts = nest.get("timestamp", nest.get("time", nest.get("t")))
+                if ts is None and isinstance(nest.get("pose"), dict):
+                    ts = nest["pose"].get("timestamp", nest["pose"].get("time", nest["pose"].get("t")))
+                if ts is not None:
+                    break
+    if ts is None:
+        return None
+
+    tracking_ok = rec.get("tracking_ok", True)
+    status = rec.get("status", rec.get("trackingStatus"))
+    if isinstance(status, str) and status.strip():
+        st_u = status.strip().upper()
+        if "LOST" in st_u or st_u in ("FAILED", "INVALID", "NOT_AVAILABLE"):
+            tracking_ok = False
+
+    R_src: Optional[np.ndarray] = None
+    t_src: Optional[np.ndarray] = None
+    is_camera_frame = False
+
+    if rec.get("cameraToWorld") is not None:
+        R_src, t_src = _extract_rt_from_obj(rec["cameraToWorld"])
+        is_camera_frame = True
+    elif rec.get("camera_to_world") is not None:
+        R_src, t_src = _extract_rt_from_obj(rec["camera_to_world"])
+        is_camera_frame = True
+    elif rec.get("cameraPose") is not None:
+        R_src, t_src = _extract_rt_from_obj(rec["cameraPose"])
+        is_camera_frame = True
+    elif rec.get("camera_pose") is not None:
+        R_src, t_src = _extract_rt_from_obj(rec["camera_pose"])
+        is_camera_frame = True
+    else:
+        R_src, t_src = _extract_rt_from_obj(rec)
+        frame_tag = rec.get("frame")
+        if isinstance(frame_tag, str) and frame_tag.strip():
+            ft = frame_tag.strip().lower()
+            if ft in ("camera", "cam", "camera_to_world", "c2w"):
+                is_camera_frame = True
+            elif ft in ("imu", "imu_to_world", "i2w"):
+                is_camera_frame = False
+            else:
+                is_camera_frame = (default_frame == "camera")
+        else:
+            is_camera_frame = (default_frame == "camera")
+
+    if R_src is None or t_src is None:
+        return None
+
+    if not is_camera_frame:
+        R_c_from_i = _orthonormalize_so3(R_imu_to_cam)
+        R_c2w_src = R_src @ R_c_from_i.T
+        t_c2w_src = t_src - R_c2w_src @ np.asarray(t_imu_to_cam, dtype=np.float64).reshape(3)
+    else:
+        R_c2w_src = R_src
+        t_c2w_src = t_src
+
+    R_hvwe, t_hvwe = convert_pose_to_hvwe(R_c2w_src, t_c2w_src, world_conv, cam_conv)
+    cov_raw = rec.get("cov_pos", rec.get("positionCovariance"))
+    cov_pos = np.asarray(cov_raw, dtype=np.float64) if cov_raw is not None else None
+    return PoseSample(
+        timestamp=float(ts),
+        R_c2w=R_hvwe,
+        t_c2w=t_hvwe,
+        cov_pos=cov_pos,
+        tracking_ok=bool(tracking_ok),
+    )
+
+
+def _extract_spectacular_frame_record(
+    rec: Dict[str, Any],
+    intrinsics: Optional[CameraIntrinsics],
+    frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]],
+    seq_idx: int,
+) -> int:
+    """Append frame timestamp & optional per-frame intrinsics from a Spectacular Rec JSONL line."""
+    if "frames" in rec and isinstance(rec["frames"], list):
+        has_per_entry_time = any(
+            (isinstance(fr, dict) and "time" in fr) or isinstance(fr, (int, float))
+            for fr in rec["frames"]
+        )
+        if has_per_entry_time:
+            for fr in rec["frames"]:
+                if isinstance(fr, dict) and "time" in fr:
+                    frame_records.append((seq_idx, float(fr["time"]), None))
+                    seq_idx += 1
+                elif isinstance(fr, (int, float)):
+                    frame_records.append((seq_idx, float(fr), None))
+                    seq_idx += 1
+        elif "time" in rec:
+            f_num = int(rec["number"]) if "number" in rec else seq_idx
+            seq_idx += 1
+            f_intr: Optional[CameraIntrinsics] = None
+            chosen_fr = None
+            for fr in rec["frames"]:
+                if isinstance(fr, dict):
+                    if fr.get("cameraInd", 0) == 0:
+                        chosen_fr = fr
+                        break
+                    if chosen_fr is None:
+                        chosen_fr = fr
+            if chosen_fr is not None and isinstance(chosen_fr.get("calibration"), dict):
+                cal_d = dict(chosen_fr["calibration"])
+                if intrinsics is not None:
+                    cal_d.setdefault("imageWidth", intrinsics.width)
+                    cal_d.setdefault("imageHeight", intrinsics.height)
+                f_intr = _parse_intrinsics_dict(cal_d, source="spectacular_rec_frame")
+            frame_records.append((f_num, float(rec["time"]), f_intr))
+    elif (
+        "number" in rec
+        and "time" in rec
+        and "position" not in rec
+        and "pose" not in rec
+        and "cameraPose" not in rec
+        and "camera_pose" not in rec
+        and "cameraToWorld" not in rec
+        and "camera_to_world" not in rec
+    ):
+        frame_records.append((int(rec["number"]), float(rec["time"]), None))
+        seq_idx += 1
+    return seq_idx
+
+
+def _finalize_frame_records(
+    frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]],
+) -> Tuple[Optional[List[float]], Optional[List[Optional[CameraIntrinsics]]]]:
+    if not frame_records:
+        return None, None
+    ordered = sorted(frame_records, key=lambda r: r[0])
+    frame_ts = [r[1] for r in ordered]
+    frame_intrs = [r[2] for r in ordered] if any(r[2] is not None for r in ordered) else None
+    return frame_ts, frame_intrs
+
+
+def _load_spectacular_frame_metadata(
+    data_path: Optional[Path],
+    intrinsics: Optional[CameraIntrinsics],
+) -> Tuple[Optional[List[float]], Optional[List[Optional[CameraIntrinsics]]]]:
+    """Read per-frame timestamps & autofocus intrinsics from a sibling data.jsonl."""
+    if data_path is None or not data_path.exists():
+        return None, None
+    frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]] = []
+    seq_idx = 0
+    with data_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            if isinstance(rec, dict):
+                seq_idx = _extract_spectacular_frame_record(rec, intrinsics, frame_records, seq_idx)
+    return _finalize_frame_records(frame_records)
+
+
 def _load_spectacular_rec(
     path: Path,
     world_conv: Optional[str],
     cam_conv: Optional[str],
 ) -> PoseTrack:
-    if path.is_dir():
-        jsonl_path = path / "vio_output.jsonl"
-        if not jsonl_path.exists():
-            jsonl_path = path / "data.jsonl"
-        if not jsonl_path.exists():
-            raise FileNotFoundError(f"No data.jsonl or vio_output.jsonl found in {path}")
-        calib_path = path / "calibration.json"
-    else:
-        jsonl_path = path
-        calib_path = path.parent / "calibration.json"
+    """Load a Spectacular Rec directory or SpectacularAI VIO `.jsonl` pose file.
 
+    When `path` is a recording directory containing a 6-DoF VIO output file
+    (`vio_poses.jsonl`, `poses.jsonl`, or `vio_output.jsonl`), those 6-DoF poses are
+    preferred (`pose_mode="pose_6dof"`, `source_format="spectacular_ai_vio"`), while
+    per-frame `frame_timestamps` and `frame_intrinsics` are still read from sibling
+    `data.jsonl` + `calibration.json`. Passing a VIO `.jsonl` file directly also
+    discovers sibling `calibration.json` and `data.jsonl` automatically.
+    """
+    vio_path: Optional[Path] = None
+    data_path: Optional[Path] = None
+
+    if path.is_dir():
+        rec_dir = path
+        for cand in _SPECTACULAR_VIO_FILENAMES:
+            p_cand = rec_dir / cand
+            if p_cand.exists():
+                vio_path = p_cand
+                break
+        p_data = rec_dir / "data.jsonl"
+        if p_data.exists():
+            data_path = p_data
+        if vio_path is None and data_path is None:
+            raise FileNotFoundError(
+                f"No vio_poses.jsonl, poses.jsonl, vio_output.jsonl, or data.jsonl found in {path}"
+            )
+    else:
+        rec_dir = path.parent
+        name_l = path.name.lower()
+        p_data = rec_dir / "data.jsonl"
+        if name_l in _SPECTACULAR_VIO_FILENAMES or (name_l != "data.jsonl" and p_data.exists()):
+            vio_path = path
+            if p_data.exists() and p_data.resolve() != path.resolve():
+                data_path = p_data
+        else:
+            data_path = path
+
+    calib_path = rec_dir / "calibration.json"
     w_c = world_conv or "enu"
     c_c = cam_conv or "opencv_rdf"
 
-    intrinsics: Optional[CameraIntrinsics] = None
-    R_imu_to_cam = np.eye(3, dtype=np.float64)
-    if calib_path.exists():
-        with calib_path.open("r", encoding="utf-8") as fh:
-            calib = json.load(fh)
-        cams = calib.get("cameras") if isinstance(calib, dict) else None
-        cam0 = cams[0] if isinstance(cams, list) and cams and isinstance(cams[0], dict) else None
-        if cam0 is not None:
-            intrinsics = _parse_intrinsics_dict(cam0, source="spectacular_rec")
-            if "imuToCamera" in cam0 and cam0["imuToCamera"] is not None:
-                T_i2c = np.asarray(cam0["imuToCamera"], dtype=np.float64).reshape(4, 4)
-                R_imu_to_cam = T_i2c[:3, :3]
-        elif isinstance(calib, dict):
-            intrinsics = _parse_intrinsics_dict(calib, source="spectacular_rec")
-            if "imuToCamera" in calib and calib["imuToCamera"] is not None:
-                T_i2c = np.asarray(calib["imuToCamera"], dtype=np.float64).reshape(4, 4)
-                R_imu_to_cam = T_i2c[:3, :3]
+    intrinsics, R_imu_to_cam, t_imu_to_cam = _load_spectacular_calibration(calib_path)
 
+    # 1. Prefer SpectacularAI 6-DoF VIO poses when present
+    if vio_path is not None:
+        vio_poses: List[PoseSample] = []
+        vio_frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]] = []
+        vio_seq = 0
+        with vio_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    continue
+                vio_seq = _extract_spectacular_frame_record(rec, intrinsics, vio_frame_records, vio_seq)
+                sample = _parse_spectacular_vio_entry(
+                    rec,
+                    w_c,
+                    c_c,
+                    R_imu_to_cam,
+                    t_imu_to_cam,
+                    default_frame="imu",
+                )
+                if sample is not None:
+                    vio_poses.append(sample)
+
+        if vio_poses or data_path is None:
+            frame_ts, frame_intrs = _load_spectacular_frame_metadata(data_path, intrinsics)
+            if frame_ts is None and vio_frame_records:
+                frame_ts, frame_intrs = _finalize_frame_records(vio_frame_records)
+            return PoseTrack(
+                poses=vio_poses,
+                intrinsics=intrinsics,
+                frame_timestamps=frame_ts,
+                frame_intrinsics=frame_intrs,
+                source_format="spectacular_ai_vio",
+                pose_mode="pose_6dof",
+            )
+
+    # 2. Fallback: load data.jsonl (inline poses or raw 100 Hz IMU integration)
+    assert data_path is not None
     poses: List[PoseSample] = []
-    # (sort_key, timestamp, optional per-frame CameraIntrinsics)
     frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]] = []
     gyro_samples: List[Tuple[float, np.ndarray]] = []
     accel_samples: List[Tuple[float, np.ndarray]] = []
     seq_idx = 0
 
-    with jsonl_path.open("r", encoding="utf-8") as fh:
+    with data_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             s = line.strip()
             if not s:
@@ -704,42 +1196,7 @@ def _load_spectacular_rec(
             if not isinstance(rec, dict):
                 continue
 
-            # Extract video frame timestamps & optional per-frame intrinsics
-            if "frames" in rec and isinstance(rec["frames"], list):
-                has_per_entry_time = any(
-                    (isinstance(fr, dict) and "time" in fr) or isinstance(fr, (int, float))
-                    for fr in rec["frames"]
-                )
-                if has_per_entry_time:
-                    for fr in rec["frames"]:
-                        if isinstance(fr, dict) and "time" in fr:
-                            frame_records.append((seq_idx, float(fr["time"]), None))
-                            seq_idx += 1
-                        elif isinstance(fr, (int, float)):
-                            frame_records.append((seq_idx, float(fr), None))
-                            seq_idx += 1
-                elif "time" in rec:
-                    f_num = int(rec["number"]) if "number" in rec else seq_idx
-                    seq_idx += 1
-                    f_intr: Optional[CameraIntrinsics] = None
-                    chosen_fr = None
-                    for fr in rec["frames"]:
-                        if isinstance(fr, dict):
-                            if fr.get("cameraInd", 0) == 0:
-                                chosen_fr = fr
-                                break
-                            if chosen_fr is None:
-                                chosen_fr = fr
-                    if chosen_fr is not None and isinstance(chosen_fr.get("calibration"), dict):
-                        cal_d = dict(chosen_fr["calibration"])
-                        if intrinsics is not None:
-                            cal_d.setdefault("imageWidth", intrinsics.width)
-                            cal_d.setdefault("imageHeight", intrinsics.height)
-                        f_intr = _parse_intrinsics_dict(cal_d, source="spectacular_rec_frame")
-                    frame_records.append((f_num, float(rec["time"]), f_intr))
-            elif "number" in rec and "time" in rec and "position" not in rec and "pose" not in rec:
-                frame_records.append((int(rec["number"]), float(rec["time"]), None))
-                seq_idx += 1
+            seq_idx = _extract_spectacular_frame_record(rec, intrinsics, frame_records, seq_idx)
 
             # Extract raw IMU sensor lines (gyroscope / accelerometer)
             sensor = rec.get("sensor")
@@ -759,24 +1216,24 @@ def _load_spectacular_rec(
                 "position" in rec
                 or "orientation" in rec
                 or "pose" in rec
+                or "cameraPose" in rec
+                or "camera_pose" in rec
+                or "cameraToWorld" in rec
+                or "camera_to_world" in rec
                 or "T_4x4" in rec
             ):
-                # Allow timestamp inside nested pose dict if missing at top level
-                if "time" not in rec and "timestamp" not in rec and isinstance(rec.get("pose"), dict):
-                    p_ts = rec["pose"].get("time", rec["pose"].get("timestamp"))
-                    if p_ts is not None:
-                        rec = dict(rec, time=p_ts)
-                sample = _parse_pose_entry_dict(rec, w_c, c_c)
+                sample = _parse_spectacular_vio_entry(
+                    rec,
+                    w_c,
+                    c_c,
+                    R_imu_to_cam,
+                    t_imu_to_cam,
+                    default_frame="camera",
+                )
                 if sample is not None:
                     poses.append(sample)
 
-    frame_ts: Optional[List[float]] = None
-    frame_intrs: Optional[List[Optional[CameraIntrinsics]]] = None
-    if frame_records:
-        frame_records.sort(key=lambda r: r[0])
-        frame_ts = [r[1] for r in frame_records]
-        if any(r[2] is not None for r in frame_records):
-            frame_intrs = [r[2] for r in frame_records]
+    frame_ts, frame_intrs = _finalize_frame_records(frame_records)
 
     if not poses and gyro_samples and accel_samples:
         imu_poses = _integrate_spectacular_imu(
@@ -992,5 +1449,8 @@ __all__ = [
     "PoseSample",
     "PoseTrack",
     "convert_pose_to_hvwe",
+    "detect_upright_rotation_cw_deg",
     "load_poses",
+    "rotate_intrinsics",
+    "rotate_pose_track_upright",
 ]

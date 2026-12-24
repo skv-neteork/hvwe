@@ -83,6 +83,7 @@ from hvwe.eyes import (
     DEFAULT_ZMAX_M,
     build_universal_vocab,
     clamp_focal_length_px,
+    detect_upright_rotation_cw_deg,
     extract_depth_and_focal,
     is_metric_depth_model,
     load_poses,
@@ -90,6 +91,7 @@ from hvwe.eyes import (
     resolve_depth_model_id,
     resolve_focal_length_px,
     resolve_geometry_mode,
+    rotate_pose_track_upright,
     should_use_known_scale,
 )
 from hvwe.ground import fit_floor, ray_floor, posture, known_scale, height_above, is_object_on_floor, KNOWN_SIZE
@@ -133,10 +135,34 @@ def segment(rgb):
 cap = cv2.VideoCapture(VIDEO)
 FPS_V = cap.get(cv2.CAP_PROP_FPS) or 25.0
 NF = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+_POSES_PATH, _REQ_GEOM_MODE = parse_eyes_runner_args()
+EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=0.0) if _POSES_PATH else None
+_ORIENT_PROP = getattr(cv2, 'CAP_PROP_ORIENTATION_META', None)
+_CV2_ORIENT_META = float(cap.get(_ORIENT_PROP) or 0.0) if _ORIENT_PROP is not None else 0.0
+UPRIGHT_ROT_CW_DEG = 0
+if EXT_POSES is not None and abs(_CV2_ORIENT_META) < 1e-3:
+    UPRIGHT_ROT_CW_DEG = detect_upright_rotation_cw_deg(EXT_POSES)
+    if UPRIGHT_ROT_CW_DEG != 0:
+        EXT_POSES = rotate_pose_track_upright(EXT_POSES, UPRIGHT_ROT_CW_DEG)
+        log(f'авто-поворот кадров по IMU: +{UPRIGHT_ROT_CW_DEG}° CW (cv2_orientation_meta={_CV2_ORIENT_META:.1f})')
+_ROT_CV2_CODE = {
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}.get(UPRIGHT_ROT_CW_DEG)
+
+
+def _rot_frame(fr):
+    if fr is None or _ROT_CV2_CODE is None:
+        return fr
+    return cv2.rotate(fr, _ROT_CV2_CODE)
+
+
 cap.set(cv2.CAP_PROP_POS_MSEC, VSTART * 1000.0)
 ok, first = cap.read()
 if not ok:
     raise SystemExit('не читается видео')
+first = _rot_frame(first)
 H, W = first.shape[:2]
 F_PX = max(W, H) / (2.0 * math.tan(math.radians(CFG['fov']) / 2.0))
 KK = (F_PX, W / 2.0, H / 2.0)
@@ -152,6 +178,7 @@ for _dt_p in (5.0, 15.0, 30.0):
         cap.set(cv2.CAP_PROP_POS_MSEC, (_v_start + _dt_p) * 1000.0)
         _ok_p, _fr_p = cap.read()
         if _ok_p:
+            _fr_p = _rot_frame(_fr_p)
             _probe_masks.append(segment(cv2.cvtColor(_fr_p, cv2.COLOR_BGR2RGB)))
 cap.set(cv2.CAP_PROP_POS_FRAMES, _cur_pos_f)
 
@@ -283,11 +310,9 @@ def floor_pixels(fmask, boxes, n=600, seed=0):
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 CX, CY = W / 2.0, H / 2.0
 _F_DEFAULT = F_PX
-_POSES_PATH, _REQ_GEOM_MODE = parse_eyes_runner_args()
-EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=0.0) if _POSES_PATH else None
 _EXT_INTR0 = EXT_POSES.intrinsics_for_frame(0, target_w=W, target_h=H) if EXT_POSES is not None else None
 EXT_F_PX = float(_EXT_INTR0.fx) if _EXT_INTR0 is not None else None
-GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': []}
+GEO = {'f_src': 'fov default', 'up_src': None, 'h_src': None, 'fallback': [], 'upright_rotation_cw_deg': int(UPRIGHT_ROT_CW_DEG)}
 g0 = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY)
 g0_eq = _CLAHE.apply(g0)
 D0, F_DEPTH0 = depth(cv2.cvtColor(first, cv2.COLOR_BGR2RGB), return_focal=True)
@@ -334,6 +359,7 @@ while len(pre) < CFG['calib_frames']:
         ok, fr = cap.read()
     if not ok:
         break
+    fr = _rot_frame(fr)
     g = _CLAHE.apply(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
     Hm, inr, _n = lk_homography(prev_g, g)
     if Hm is not None:
@@ -345,6 +371,7 @@ if E('HVWE_E3_CAMERA', 'auto') in ('fixed', 'moving'):
     FIXED = E('HVWE_E3_CAMERA') == 'fixed'
 cap.set(cv2.CAP_PROP_POS_MSEC, VSTART * 1000.0)
 ok, first = cap.read()
+first = _rot_frame(first)
 # наклон и фокус: (1) люди — рост любой, но не зависит от дальности, вертикали сходятся; (2) горизонт по линиям пола; (3) пол по глубине
 UP0, f_vp = up_from_vps(vps0, F_PX, CX, CY, W)
 GEO['pitch_vp'] = round(pitch_roll(rc2w_from_up(UP0))[0], 1) if UP0 is not None else None
@@ -395,6 +422,8 @@ if H_CAM is None or not (_h_bounds[0] <= H_CAM <= _h_bounds[1]):
     H_CAM, GEO['h_src'] = CFG['h_default'], 'default'; GEO['fallback'].append('height')
 if EXT_POSES is not None and EXT_POSES.poses and abs(float(EXT_POSES.poses[0].t_c2w[1])) < 0.25:
     EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=H_CAM)
+    if UPRIGHT_ROT_CW_DEG != 0:
+        EXT_POSES = rotate_pose_track_upright(EXT_POSES, UPRIGHT_ROT_CW_DEG)
 GEOM_MODE = resolve_geometry_mode(
     _REQ_GEOM_MODE,
     has_poses=(EXT_POSES is not None and bool(EXT_POSES.poses)),
@@ -1005,7 +1034,7 @@ try:
                         f'сбоев {us["stats"]["glitches_rejected"]}) | структура {us["structure"]["confirmed_occupied"]} вокс / {us["structure"]["free_area_m2"]} м² | '
                         f'ядро {s["core_ms_mean"]} мс | f={FT:.0f} h={unified.cam_h:.2f}')
         ok, frame = cap.read()
-        frame = frame if ok else None
+        frame = _rot_frame(frame) if ok else None
 except Exception:
     traceback.print_exc()
 log(f'кадров {n_frames}, кадров ядра {n_core}, морганий {n_blink}, мяч найден {ball_dets} раз')
@@ -1197,7 +1226,7 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
          geometry=dict(f_px_start=round(float(F_PX), 1), f_px_end=round(float(FT), 1), f_src=GEO['f_src'], f_depth_pro=GEO.get('f_depth_pro'), pitch_deg=round(pr0[0], 1), roll_deg=round(pr0[1], 1),
                        up_src=GEO['up_src'], pitch_people=GEO.get('pitch_people'), pitch_vp=GEO.get('pitch_vp'),
                        people_samples=GEO.get('people_samples'), cam_h_m=round(float(H_CAM if FIXED else (floor['cam_h'] if floor else 0)), 2), h_src=GEO['h_src'],
-                       fallback=GEO['fallback'] or None, cam_bad_frames=cam.bad if cam else None, cam_rekeys=cam.rekeys if cam else None,
+                       fallback=GEO['fallback'] or None, upright_rotation_cw_deg=int(UPRIGHT_ROT_CW_DEG), cam_bad_frames=cam.bad if cam else None, cam_rekeys=cam.rekeys if cam else None,
                        cam_orb_resets=cam.orb_ok if cam else None),
          scale=scale_src, scale_objects=dict(scale_used), depth_model=DEPTH_ID,
          stature_median_2s=med(stats_), pose_rejected=pose_rejected,

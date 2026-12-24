@@ -11,7 +11,14 @@ from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, T
 import numpy as np
 
 from .geometry_mode import GeometryMode, resolve_geometry_mode
-from .pose_io import CameraIntrinsics, PoseTrack, load_poses
+from .pose_io import (
+    CameraIntrinsics,
+    PoseTrack,
+    detect_upright_rotation_cw_deg,
+    load_poses,
+    rotate_intrinsics,
+    rotate_pose_track_upright,
+)
 from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 
 DEFAULT_DEPTH_ID: str = "apple/DepthPro-hf"
@@ -310,6 +317,9 @@ __all__ = [
     "PoseTrack",
     "CameraIntrinsics",
     "load_poses",
+    "detect_upright_rotation_cw_deg",
+    "rotate_intrinsics",
+    "rotate_pose_track_upright",
     "GeometryMode",
     "resolve_geometry_mode",
     "UnifiedEyes",
