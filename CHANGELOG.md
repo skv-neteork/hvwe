@@ -2,22 +2,24 @@
 
 All notable changes to HVWE are documented in this file.
 
-## [0.3.0] — 2026-12-23
+## [0.3.0] — 2026-12-24
 
-Unified 3D Eyes: primary 3D WorldMap with universal multi-frame confirmation and always-on structural geometry.
+Unified 3D Eyes, native 6-DoF ARKit/VIO/IMU pose ingestion, always-on structural geometry, and Deep Sleep multi-visit consolidation.
 
 ### Added
 
 - `unified_eyes.py`: single universal 3D-eyes loop (`UnifiedEyes`, `UnifiedEyesConfig`, `FramePacket`, `Detection3D`) with minimal unified configuration and zero per-class or per-scene hardcodes.
+- `pose_io.py`: native SpatialCapture ARKit 6-DoF loader, SpectacularAI VIO 6-DoF support, raw 100 Hz IMU 3-DoF rotation + gravity upright auto-rotation, and per-frame intrinsics.
+- `deep_sleep.py`: pure-NumPy + SQLite multi-visit `DeepSleepConsolidator` with `Beta(1, 1)` landmark permanence, 2D structural wall+floor `SE(2)+dy` alignment with safe refusal, and rare anomaly retention (`MOVED`/`MISSING`).
 - Bayesian multi-frame confirmation gate + geometry-first 3D association (`UnifiedEyes`): single-frame noisy 2D detections and tracker ID switches never pollute the confirmed 3D WorldMap or spawn duplicate objects; confirmed objects persist across brief occlusions, blur frames, and out-of-view camera motion without single-frame jumps.
 - `canonical_priors.metric_plausibility()`: universal positive-volume, aspect-ratio, and canonical-size plausibility scoring shared across all classes.
-- `world_map.StructuralMap`: sparse world-frame 3D Bayesian occupancy + free-space ray carving + wall AABB clustering, always active so empty environments (e.g. empty corridors with 0 dynamic objects) still produce readable 3D geometry and traversable workspace maps.
-- `camera_geom.classify_camera_motion()`: fixes the inverted moving-vs-stationary camera classifier in `eyes_runner.py`.
-- Pure-CPU test suite `tests/test_unified_eyes_v03.py` covering empty corridor noise rejection + structural geometry, multi-object moving-camera walkthroughs, bg-flow ego-motion, and `hvwe.eyes.run_video` backward compatibility.
+- `world_map.StructuralMap`: sparse world-frame 3D Bayesian occupancy + free-space ray carving + wall AABB clustering + 2D structural export, always active so empty environments still produce readable 3D geometry and traversable workspace maps.
+- `camera_geom.classify_camera_motion()` & `resolve_fixed_camera_mode()`: fixes the inverted moving-vs-stationary classifier and prevents standing-start `pose_6dof` walkthroughs from activating the 2D-homography `CamRot` branch.
+- Pure-CPU test suite `tests/test_unified_eyes_v03.py` + `tests/test_deep_sleep.py` + `tests/test_pose_io.py` (247 passed, 1 skipped).
 
 ### Changed
 
-- `eyes_runner.py` now delegates frame fusion, object confirmation, and structural mapping to `UnifiedEyes`, removes the hardcoded indoor basketball/`ball_net` (`conf=0.05`) pass and raw-pulse fallback, and exports `unified_scene_graph.json` alongside `eyes3_report.json` and `eyes3_topview.png`.
+- `eyes_runner.py` now delegates frame fusion, object confirmation, and structural mapping to `UnifiedEyes`, uses universal DepthPro metric depth with motion-adaptive keyframe gating, draws clean static object markers on `eyes3_topview.png`, and exports `unified_scene_graph.json` alongside `eyes3_report.json` and `eyes3_topview.png`.
 - `eyes.py` preserves full backward compatibility for `hvwe.eyes.run_video()` while adding optional `config: UnifiedEyesConfig`.
 
 ## [0.2.0] — 2026-12-22

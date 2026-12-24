@@ -5,13 +5,13 @@
 <h1 align="center">HVWE — Hierarchical Vector World Engine</h1>
 
 <p align="center">
-  <strong>v0.2.0</strong> · 3D-first spatial world model for LLM and robotics agents
+  <strong>v0.3.0</strong> · 3D-first spatial world model for LLM and robotics agents
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Tests-204%20passed-brightgreen.svg" alt="Tests: 204 passed">
+  <img src="https://img.shields.io/badge/Tests-247%20passed-brightgreen.svg" alt="Tests: 247 passed">
   <img src="https://img.shields.io/badge/Runtime-Pure%20CPU-orange.svg" alt="Runtime: Pure CPU">
 </p>
 
@@ -26,20 +26,16 @@
 
 Instead of streaming raw video frames into a multimodal LLM every second, HVWE maintains a persistent 3D metric map of rooms, objects, physical laws, and learned affordances on CPU (requiring only `numpy` and SQLite, zero `torch`). Incoming observations are reconciled against the 3D scene baseline so the upstream LLM only receives compact ~48-token JSON deltas when something genuinely changes or poses a hazard.
 
-## What's new in v0.2.0
+## What's new in v0.3.0
 
-`v0.2.0` is the persistent-world release on top of `v0.1.0`. The CPU test suite is **204 passed, 1 skipped** (`pybullet` optional).
+`v0.3.0` adds **Unified 3D Eyes**, native **6-DoF ARKit / VIO / IMU** pose ingestion, always-on **StructuralMap** geometry, and **Deep Sleep** multi-visit consolidation on top of `v0.2.0` (CPU test suite: **247 passed, 1 skipped**).
 
-- **Persistent SQLite world DB + event log.** `WorldDBConfig` enables WAL on `world.hvwe.db`. `WorldHistory` records a Git-like `world_commits` event log (`diff`, `checkout_at`, TTL pruning). Loaded scene objects and human-readable labels (`chair`, `cabinet`, `trash can`) survive process restart, including `hvwe-mcp --db`.
-- **Automatic metric scale and movability priors.** `canonical_priors.py` estimates uncalibrated monocular scenes with `auto_prior` (`scale_m="auto"`) from typical object sizes, and supplies low-confidence `movable` priors until PropertyMemory has observations.
-- **OBB carry imagination.** MentalWorkspace uses 2D oriented-box SAT for spatial clearance, including 90° yaw, exposed as MCP tool `hvwe_imagine_carry`.
-- **`hvwe-mcp` 0.2.0.** Thin pure-CPU JSON-RPC / MCP stdio server: `hvwe_world_state`, `hvwe_recognize_room`, `hvwe_imagine_walk`, `hvwe_imagine_carry`, `hvwe_world_diff`, `hvwe_checkout_at`.
+- **Unified 3D Eyes (`unified_eyes.py`).** Single universal 3D tracking & Bayesian confirmation loop with zero per-class or per-scene hardcodes, geometry-first association, visibility-aware pruning, and always-on 3D `StructuralMap` (walls + traversable floor).
+- **Native 6-DoF / 3-DoF external poses (`pose_io.py`).** Direct SpatialCapture ARKit 6-DoF, SpectacularAI VIO, and raw 100 Hz IMU gravity-upright support with per-frame intrinsics and DepthPro metric depth.
+- **Deep Sleep consolidation (`deep_sleep.py`).** Pure-NumPy + SQLite multi-visit fusion with `Beta(1, 1)` landmark permanence, 2D structural `SE(2)+dy` wall+floor alignment with safe refusal, and `MOVED`/`MISSING` anomaly retention.
+- **Verified on real 37.5 m 6-DoF walkthrough (`sc_long1`, 2429 frames / 406 core).** Closed-loop trajectory (`0.489 m` net closure, `0` pose jumps, `0` reentry errors), clean wall/floor structure (`1572` traversable cells), and `18` confirmed objects with `0.00 m/s` false static velocity.
 
-### Known limitation
-
-The bundled monocular video extractor (`VGGT` + `YOLO`) is still experimental on long or complex real-world walkthroughs, for example outdoor-to-indoor turns. Sliding-window trajectory alignment (`Sim(3)` / pose-graph) and multi-frame instance tracking are scheduled for `v0.3.0`. `v0.2.0` is the persistent metric world, MCP, and carry/walk layer on top of an already extracted `scene_graph.json`.
-
-See [CHANGELOG.md](CHANGELOG.md) for the full `v0.2.0` notes.
+See [CHANGELOG.md](CHANGELOG.md) for the full `v0.3.0` and `v0.2.0` release notes.
 
 ## VLM vs HVWE
 
