@@ -1,7 +1,8 @@
 """Pure-NumPy external 6-DoF camera pose & intrinsics I/O for HVWE.
 
-Supports Spectacular Rec (`data.jsonl` + `calibration.json`), SpectacularAI VIO
-6-DoF output (`vio_poses.jsonl` / `poses.jsonl` / `vio_output.jsonl` + sibling
+Supports SpatialCapture ARKit (`manifest.json` + `frames.jsonl`), Spectacular Rec
+(`data.jsonl` + `calibration.json`), SpectacularAI VIO 6-DoF output
+(`vio_poses.jsonl` / `poses.jsonl` / `vio_output.jsonl` + sibling
 `calibration.json` & `data.jsonl`), universal `poses.json`, header-driven CSV
 (`poses.csv`), and TUM RGB-D `.txt`.
 Converts arbitrary world/camera conventions into HVWE's native frame:
@@ -1262,6 +1263,159 @@ def _load_spectacular_rec(
     )
 
 
+def _read_spatialcapture_manifest(manifest_path: Path) -> Optional[Dict[str, Any]]:
+    """Return parsed manifest dict if `manifest_path` is a SpatialCapture manifest.json."""
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    app = data.get("app")
+    if isinstance(app, str) and app.strip().lower() == "spatialcapture":
+        return data
+    return None
+
+
+def _resolve_spatialcapture_dir(rec_dir: Path) -> Optional[Tuple[Path, Path, Dict[str, Any]]]:
+    manifest_path = rec_dir / "manifest.json"
+    manifest = _read_spatialcapture_manifest(manifest_path)
+    if manifest is None:
+        return None
+    frames_rel = manifest.get("frames") or "frames.jsonl"
+    frames_path = rec_dir / str(frames_rel)
+    if not frames_path.is_file():
+        fallback = rec_dir / "frames.jsonl"
+        if fallback.is_file():
+            frames_path = fallback
+        else:
+            return None
+    return manifest_path, frames_path, manifest
+
+
+def _resolve_spatialcapture_paths(path: Path) -> Optional[Tuple[Path, Path, Dict[str, Any]]]:
+    """Detect a SpatialCapture recording from its folder, parent folder, frames.jsonl, or manifest.json."""
+    if path.is_dir():
+        direct = _resolve_spatialcapture_dir(path)
+        if direct is not None:
+            return direct
+        matches: List[Tuple[Path, Path, Dict[str, Any]]] = []
+        for sub in sorted(p for p in path.iterdir() if p.is_dir()):
+            resolved = _resolve_spatialcapture_dir(sub)
+            if resolved is not None:
+                matches.append(resolved)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = [m[0].parent.name for m in matches]
+            raise ValueError(
+                f"Multiple SpatialCapture sessions found under {path}: {names}; "
+                "pass a specific session directory."
+            )
+        return None
+
+    if path.is_file():
+        if path.name.lower() == "manifest.json":
+            return _resolve_spatialcapture_dir(path.parent)
+        if path.suffix.lower() == ".jsonl":
+            manifest_path = path.parent / "manifest.json"
+            manifest = _read_spatialcapture_manifest(manifest_path)
+            if manifest is not None:
+                return manifest_path, path, manifest
+    return None
+
+
+def _load_spatialcapture_arkit(
+    path: Path,
+    world_conv: Optional[str],
+    cam_conv: Optional[str],
+) -> PoseTrack:
+    """Load a SpatialCapture ARKit 6-DoF recording (`manifest.json` + `frames.jsonl`)."""
+    resolved = _resolve_spatialcapture_paths(path)
+    if resolved is None:
+        raise FileNotFoundError(
+            f"SpatialCapture manifest.json (app='SpatialCapture') and frames.jsonl not found for {path}"
+        )
+    _, frames_path, manifest = resolved
+    w_c = world_conv or "arkit_yup"
+    c_c = cam_conv or "arkit_rub"
+    default_w = manifest.get("videoWidth")
+    default_h = manifest.get("videoHeight")
+
+    poses: List[PoseSample] = []
+    frame_records: List[Tuple[int, float, Optional[CameraIntrinsics]]] = []
+    first_intrinsics: Optional[CameraIntrinsics] = None
+    seq_idx = 0
+
+    with frames_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            if not isinstance(rec, dict):
+                continue
+
+            ts_raw = rec.get("timestamp", rec.get("time", rec.get("t")))
+            if ts_raw is None:
+                continue
+            ts = float(ts_raw)
+
+            R_src, t_src = _extract_rt_from_obj(rec)
+            if R_src is None or t_src is None:
+                continue
+
+            tracking_ok = bool(rec.get("tracking_ok", True))
+            t_state = rec.get("trackingState", rec.get("status", rec.get("trackingStatus")))
+            if isinstance(t_state, str) and t_state.strip():
+                st_l = t_state.strip().lower()
+                if (
+                    st_l in ("notavailable", "not_available", "failed", "invalid", "lost")
+                    or "notavailable" in st_l
+                    or "not_available" in st_l
+                    or "lost" in st_l
+                    or "initializing" in st_l
+                    or "relocalizing" in st_l
+                ):
+                    tracking_ok = False
+
+            R_hvwe, t_hvwe = convert_pose_to_hvwe(R_src, t_src, w_c, c_c)
+            poses.append(
+                PoseSample(
+                    timestamp=ts,
+                    R_c2w=R_hvwe,
+                    t_c2w=t_hvwe,
+                    tracking_ok=tracking_ok,
+                )
+            )
+
+            intr_in = dict(rec)
+            if default_w is not None:
+                intr_in.setdefault("imageWidth", default_w)
+            if default_h is not None:
+                intr_in.setdefault("imageHeight", default_h)
+            f_intr = _parse_intrinsics_dict(intr_in, source="spatialcapture_arkit")
+            if f_intr is not None and first_intrinsics is None:
+                first_intrinsics = f_intr
+
+            f_idx = int(rec["index"]) if rec.get("index") is not None else seq_idx
+            frame_records.append((f_idx, ts, f_intr))
+            seq_idx += 1
+
+    frame_ts, frame_intrs = _finalize_frame_records(frame_records)
+    return PoseTrack(
+        poses=poses,
+        intrinsics=first_intrinsics,
+        frame_timestamps=frame_ts,
+        frame_intrinsics=frame_intrs,
+        source_format="spatialcapture_arkit",
+        pose_mode="pose_6dof",
+    )
+
+
 def _load_poses_json(
     path: Path,
     world_conv: Optional[str],
@@ -1398,7 +1552,9 @@ def load_poses(
 
     fmt = str(format or "auto").strip().lower()
     if fmt == "auto":
-        if p.is_dir() or p.suffix.lower() == ".jsonl":
+        if _resolve_spatialcapture_paths(p) is not None:
+            fmt = "spatialcapture_arkit"
+        elif p.is_dir() or p.suffix.lower() == ".jsonl":
             fmt = "spectacular_rec"
         elif p.suffix.lower() == ".json":
             fmt = "poses_json"
@@ -1409,7 +1565,9 @@ def load_poses(
         else:
             raise ValueError(f"Cannot auto-detect pose format for {p}")
 
-    if fmt in ("spectacular_rec", "spectacular", "jsonl"):
+    if fmt in ("spatialcapture_arkit", "spatialcapture", "arkit"):
+        track = _load_spatialcapture_arkit(p, world_convention, cam_convention)
+    elif fmt in ("spectacular_rec", "spectacular", "jsonl"):
         track = _load_spectacular_rec(p, world_convention, cam_convention)
     elif fmt in ("poses_json", "json"):
         track = _load_poses_json(p, world_convention, cam_convention)

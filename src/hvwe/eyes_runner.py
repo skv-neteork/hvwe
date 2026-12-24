@@ -420,7 +420,12 @@ H_CAM = height_from_depth(us, vs, D0[vs.clip(0, H - 1), us.clip(0, W - 1)], F_PX
 GEO['h_src'] = 'mono depth of floor'
 if H_CAM is None or not (_h_bounds[0] <= H_CAM <= _h_bounds[1]):
     H_CAM, GEO['h_src'] = CFG['h_default'], 'default'; GEO['fallback'].append('height')
-if EXT_POSES is not None and EXT_POSES.poses and abs(float(EXT_POSES.poses[0].t_c2w[1])) < 0.25:
+if (
+    EXT_POSES is not None
+    and EXT_POSES.poses
+    and EXT_POSES.pose_mode != 'pose_6dof'
+    and abs(float(EXT_POSES.poses[0].t_c2w[1])) < 0.25
+):
     EXT_POSES = load_poses(_POSES_PATH, initial_cam_height_m=H_CAM)
     if UPRIGHT_ROT_CW_DEG != 0:
         EXT_POSES = rotate_pose_track_upright(EXT_POSES, UPRIGHT_ROT_CW_DEG)
@@ -718,7 +723,7 @@ try:
                     fpts = np.stack([(us - CX) * z / FT, (CY - vs) * z / FT, z], 1)[kz]
                     fl = fit_floor(fpts)
                     floor = ({'n': (0.85*floor['n']+0.15*fl['n'])/np.linalg.norm(0.85*floor['n']+0.15*fl['n']), 'd': 0.85*floor['d']+0.15*fl['d'], 'cam_h': 0.9*floor['cam_h']+0.1*fl['cam_h']} if (fl and floor) else (fl or floor))
-                    if floor is not None:
+                    if floor is not None and not _ext_is_6dof:
                         _h_lo, _h_hi = EYES_CFG.cam_height_bounds
                         if _h_lo <= floor['cam_h'] <= _h_hi:
                             unified.cam_h = float(np.clip(0.85 * unified.cam_h + 0.15 * float(floor['cam_h']), _h_lo, _h_hi))

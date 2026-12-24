@@ -924,3 +924,177 @@ def test_deep_sleep_unobserved_zero_penalty_and_visual_moved():
     assert lms["far_statue"].visits_absent == 0
     assert lms["far_statue"].presence_beta == 1.0
     conn.close()
+
+
+# ------------------------------------------------------------------ 6. SpatialCapture ARKit 6-DoF
+
+
+def test_load_poses_spatialcapture_arkit_synthetic_and_upright_6dof(tmp_path: Path):
+    parent = tmp_path / "sc_parent"
+    take_dir = parent / "take_01"
+    take_dir.mkdir(parents=True)
+
+    manifest = {
+        "app": "SpatialCapture",
+        "frames": "frames.jsonl",
+        "videoWidth": 1920,
+        "videoHeight": 1440,
+        "worldCoordinates": "ARKit right-handed, +Y up, meters; local session origin",
+        "cameraCoordinates": "ARKit/OpenGL: +X right, +Y up, -Z forward; native landscape camera image",
+    }
+    (take_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Frame 0: phone held vertically (world-up = [-1, 0, 0] in ARKit camera), looking along ARKit -Z_w (+Z_hvwe)
+    # R_arkit: +X_c -> -Y_w, +Y_c -> +X_w, +Z_c -> +Z_w (det == +1)
+    T0 = [
+        [0.0, 1.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.12],
+        [0.0, 0.0, 1.0, -2.5],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    # Frame 1: same vertical roll, yawed -90 deg about +Y_w in ARKit (camera looks toward +X_w)
+    # R_y(-90) @ R_roll = [[0,0,-1],[0,1,0],[1,0,0]] @ [[0,1,0],[-1,0,0],[0,0,1]]
+    #                   = [[0,0,-1],[-1,0,0],[0,1,0]] (det == +1)
+    T1 = [
+        [0.0, 0.0, -1.0, 2.0],
+        [-1.0, 0.0, 0.0, 0.15],
+        [0.0, 1.0, 0.0, -3.5],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    # Frame 2: tracking lost ("notAvailable")
+    T2 = [
+        [0.0, 1.0, 0.0, 2.0],
+        [-1.0, 0.0, 0.0, 0.15],
+        [0.0, 0.0, 1.0, -3.5],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+    K0 = [[1456.0, 0.0, 963.0], [0.0, 1456.0, 717.0], [0.0, 0.0, 1.0]]
+    K1 = [[1450.0, 0.0, 962.0], [0.0, 1450.0, 718.0], [0.0, 0.0, 1.0]]
+
+    rows = [
+        {
+            "index": 0,
+            "timestamp": 0.0,
+            "cameraToWorld": T0,
+            "intrinsics": K0,
+            "imageWidth": 1920,
+            "imageHeight": 1440,
+            "trackingState": "normal",
+        },
+        {
+            "index": 1,
+            "timestamp": 0.1,
+            "cameraToWorld": T1,
+            "intrinsics": K1,
+            "imageWidth": 1920,
+            "imageHeight": 1440,
+            "trackingState": "normal",
+        },
+        {
+            "index": 2,
+            "timestamp": 0.2,
+            "cameraToWorld": T2,
+            "intrinsics": K1,
+            "imageWidth": 1920,
+            "imageHeight": 1440,
+            "trackingState": "notAvailable",
+        },
+    ]
+    (take_dir / "frames.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    # Auto-detection works from session folder, frames.jsonl directly, and parent folder
+    tr_dir = load_poses(take_dir)
+    tr_file = load_poses(take_dir / "frames.jsonl")
+    tr_parent = load_poses(parent)
+
+    for tr in (tr_dir, tr_file, tr_parent):
+        assert tr.source_format == "spatialcapture_arkit"
+        assert tr.pose_mode == "pose_6dof"
+        assert len(tr.poses) == 3
+        assert tr.poses[0].tracking_ok is True
+        assert tr.poses[1].tracking_ok is True
+        assert tr.poses[2].tracking_ok is False
+        for ps in tr.poses:
+            assert math.isclose(float(np.linalg.det(ps.R_c2w)), 1.0, abs_tol=1e-9)
+            assert np.allclose(ps.R_c2w.T @ ps.R_c2w, np.eye(3), atol=1e-6)
+
+    # Known ARKit poses map to exact HVWE poses (Z flips in world & camera -> det stays +1)
+    # Frame 0: t_hvwe = [1.0, 0.12, +2.5], R_hvwe = [[0,1,0],[-1,0,0],[0,0,1]]
+    assert np.allclose(tr_dir.poses[0].t_c2w, [1.0, 0.12, 2.5], atol=1e-9)
+    assert np.allclose(tr_dir.poses[0].R_c2w, [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], atol=1e-9)
+    # Frame 1: t_hvwe = [2.0, 0.15, +3.5], camera +Z_hvwe (forward) points along +X_hvwe
+    expected_R1 = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float64)
+    assert np.allclose(tr_dir.poses[1].t_c2w, [2.0, 0.15, 3.5], atol=1e-9)
+    assert np.allclose(tr_dir.poses[1].R_c2w, expected_R1, atol=1e-9)
+    assert np.allclose(tr_dir.poses[1].R_c2w @ np.array([0.0, 0.0, 1.0]), [1.0, 0.0, 0.0], atol=1e-9)
+
+    # Per-frame intrinsics
+    i0 = tr_dir.intrinsics_for_frame(0)
+    i1 = tr_dir.intrinsics_for_frame(1)
+    assert i0 is not None and math.isclose(i0.fx, 1456.0) and (i0.width, i0.height) == (1920, 1440)
+    assert i1 is not None and math.isclose(i1.fx, 1450.0)
+
+    # Gravity upright auto-rotation detects +90 deg CW, keeps t_c2w, and preserves world rays
+    rot_deg = detect_upright_rotation_cw_deg(tr_dir)
+    assert rot_deg == 90
+    tr_up = rotate_pose_track_upright(tr_dir, rot_deg)
+    assert tr_up.pose_mode == "pose_6dof"
+    assert tr_up.source_format == "spatialcapture_arkit"
+    for p_orig, p_up in zip(tr_dir.poses, tr_up.poses):
+        assert np.allclose(p_up.t_c2w, p_orig.t_c2w, atol=1e-12)
+        assert math.isclose(float(np.linalg.det(p_up.R_c2w)), 1.0, abs_tol=1e-9)
+
+    # Verify exact 3D world ray invariance under 90 deg CW pixel rotation: (u', v') = (H - 1 - v, u)
+    intr_orig = tr_dir.intrinsics_for_frame(0)
+    intr_up = tr_up.intrinsics_for_frame(0)
+    assert intr_orig is not None and intr_up is not None
+    assert (intr_up.width, intr_up.height) == (1440, 1920)
+    for u, v in ((963.0, 717.0), (400.0, 300.0), (1500.0, 1100.0)):
+        u_p = (intr_orig.height - 1) - v
+        v_p = u
+        d_orig = np.array(
+            [(u - intr_orig.cx) / intr_orig.fx, (intr_orig.cy - v) / intr_orig.fy, 1.0],
+            dtype=np.float64,
+        )
+        d_up = np.array(
+            [(u_p - intr_up.cx) / intr_up.fx, (intr_up.cy - v_p) / intr_up.fy, 1.0],
+            dtype=np.float64,
+        )
+        ray_w_orig = tr_dir.poses[0].R_c2w @ d_orig
+        ray_w_up = tr_up.poses[0].R_c2w @ d_up
+        assert np.allclose(ray_w_up, ray_w_orig, atol=1e-9)
+
+    # Full 6-DoF poses in UnifiedEyes are never overridden by VO / default height
+    ue = UnifiedEyes(config=UnifiedEyesConfig(confirm_frames=1, cam_height_m=1.60))
+    for k in (0, 1):
+        ps = tr_up.pose_for_frame(k, fallback_t=float(k) * 0.1)
+        assert ps is not None
+        ue.step(FramePacket(timestamp=ps.timestamp, camera_pose_world=(ps.R_c2w, ps.t_c2w), bg_flow=None))
+        assert ue.cam_R3 is not None and np.allclose(ue.cam_R3, ps.R_c2w, atol=1e-9)
+        assert ue.cam_T3 is not None and np.allclose(ue.cam_T3, ps.t_c2w, atol=1e-9)
+        assert np.allclose(ue.cam_T, [ps.t_c2w[0], ps.t_c2w[2]], atol=1e-9)
+        assert math.isclose(ue.cam_h, float(ps.t_c2w[1]), abs_tol=1e-9)
+
+
+def test_load_poses_spatialcapture_real_visits_if_present():
+    v1_dir = Path("/tmp/sc_pack/sc_visit1")
+    v2_dir = Path("/tmp/sc_pack/sc_visit2")
+    if not (v1_dir.is_dir() and v2_dir.is_dir()):
+        pytest.skip("Real SpatialCapture folders /tmp/sc_pack/sc_visit{1,2} not present")
+
+    expected = [
+        (v1_dir, 202, 4.5441),
+        (v2_dir, 355, 3.8581),
+    ]
+    for folder, exp_n, exp_path in expected:
+        tr = load_poses(folder)
+        assert tr.source_format == "spatialcapture_arkit"
+        assert tr.pose_mode == "pose_6dof"
+        assert len(tr.poses) == exp_n
+        assert detect_upright_rotation_cw_deg(tr) == 90
+        dets = [float(np.linalg.det(p.R_c2w)) for p in tr.poses]
+        assert min(dets) > 1.0 - 1e-6 and max(dets) < 1.0 + 1e-6
+        assert math.isclose(tr.summary()["path_length_m"], exp_path, abs_tol=1e-2)
+        tr_up = rotate_pose_track_upright(tr, 90)
+        assert math.isclose(tr_up.summary()["path_length_m"], exp_path, abs_tol=1e-2)
