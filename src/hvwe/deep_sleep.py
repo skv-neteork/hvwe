@@ -727,13 +727,23 @@ class DeepSleepConsolidator:
 
         new_traj = episode.camera_trajectory
         if episode.camera_trajectory is not None:
-            traj = np.asarray(episode.camera_trajectory, dtype=np.float64).reshape(-1, 3)
-            if len(traj) > 0:
+            raw_traj = np.asarray(episode.camera_trajectory, dtype=np.float64)
+            if raw_traj.size == 0:
+                new_traj = raw_traj.copy()
+            elif raw_traj.ndim == 2 and raw_traj.shape[1] >= 5:
+                # Scene-graph format: [frame, t, x, y, z, ...] — preserve prefix cols, transform xyz.
+                xyz = raw_traj[:, 2:5]
+                t_xz_all = xyz[:, [0, 2]] @ R.T + t_xz[None, :]
+                t_y_all = xyz[:, 1] + float(dy)
+                new_traj = raw_traj.copy()
+                new_traj[:, 2] = t_xz_all[:, 0]
+                new_traj[:, 3] = t_y_all
+                new_traj[:, 4] = t_xz_all[:, 1]
+            else:
+                traj = raw_traj.reshape(-1, 3)
                 t_xz_all = traj[:, [0, 2]] @ R.T + t_xz[None, :]
                 t_y_all = traj[:, 1] + float(dy)
                 new_traj = np.stack([t_xz_all[:, 0], t_y_all, t_xz_all[:, 1]], axis=1)
-            else:
-                new_traj = traj.copy()
 
         ep_wall, ep_floor, ep_vs, ep_floor_y = _extract_episode_structure(episode)
         new_wall = (ep_wall @ R.T + t_xz[None, :]) if len(ep_wall) > 0 else episode.wall_xz
@@ -1354,8 +1364,9 @@ class DeepSleepConsolidator:
 
         # Tier 4: camera trajectory proximity (fallback when no 2D coverage data exists)
         if episode.camera_trajectory is not None:
-            traj = np.asarray(episode.camera_trajectory, dtype=np.float64).reshape(-1, 3)
-            if len(traj) > 0:
+            raw_traj = np.asarray(episode.camera_trajectory, dtype=np.float64)
+            if raw_traj.size > 0:
+                traj = raw_traj[:, 2:5] if (raw_traj.ndim == 2 and raw_traj.shape[1] >= 5) else raw_traj.reshape(-1, 3)
                 dists = np.linalg.norm(traj - p[None, :], axis=1)
                 return bool(float(np.min(dists)) <= self.config.visibility_radius_m)
 
