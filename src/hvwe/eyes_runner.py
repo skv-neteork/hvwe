@@ -76,7 +76,7 @@ if DEV == 'cuda':
     torch.cuda.empty_cache()
 
 from hvwe.contracts import SensoryPulse, EyeRequestQueue, PolarUncertainty
-from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, floor_point, height_from_depth, pitch_roll, rc2w_from_up, rot_zoom_from_homography,
+from hvwe.camera_geom import (calibrate_from_people, classify_camera_motion, floor_point, height_from_depth, pitch_roll, rc2w_from_up, resolve_fixed_camera_mode, rot_zoom_from_homography,
                               to_pixel, up_from_pitch_roll, up_from_vps, vanishing_points, vertical_plane_point)
 from hvwe.ego_motion import SceneStabilizer
 from hvwe.eyes import (
@@ -380,9 +380,11 @@ while len(pre) < CFG['calib_frames']:
         pre.append((inr, rot_zoom_from_homography(Hm, F_PX, CX, CY)[2]))
     prev_g = g
 _cam_motion = classify_camera_motion(pre, min_inlier_ratio=CFG['fixed_inl'], max_rot_residual=CFG['fixed_res'])
-FIXED = bool(_cam_motion['fixed'])
-if E('HVWE_E3_CAMERA', 'auto') in ('fixed', 'moving'):
-    FIXED = E('HVWE_E3_CAMERA') == 'fixed'
+FIXED = resolve_fixed_camera_mode(
+    bool(_cam_motion['fixed']),
+    camera_env=E('HVWE_E3_CAMERA', 'auto'),
+    pose_mode=(EXT_POSES.pose_mode if (EXT_POSES is not None and EXT_POSES.poses) else None),
+)
 cap.set(cv2.CAP_PROP_POS_MSEC, VSTART * 1000.0)
 ok, first = cap.read()
 first = _rot_frame(first)
@@ -1404,9 +1406,13 @@ if pts:
     for r in sorted(traj):
         tr = traj[r]
         col = TEAMC.get(team.get(r), (240, 190, 80))
-        for a_, b_ in zip(tr[:-1], tr[1:]):
-            if b_[0] - a_[0] < 0.6:
-                cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), col if b_[3] == 0 else (90, 90, 90), 1)
+        _tr_u = unified.tracks.get(r)
+        if _tr_u is not None and _tr_u.is_static:
+            cv2.circle(img, pix(tr[-1][1], tr[-1][2]), 4, col, -1)
+        else:
+            for a_, b_ in zip(tr[:-1], tr[1:]):
+                if b_[0] - a_[0] < 0.6:
+                    cv2.line(img, pix(a_[1], a_[2]), pix(b_[1], b_[2]), col if b_[3] == 0 else (90, 90, 90), 1)
         cv2.putText(img, f'{tr[-1][6]}#{r}', pix(tr[-1][1], tr[-1][2]), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1)
     cv2.imwrite(os.path.join(OUT, 'eyes3_topview.png'), img)
 log('готово:', OUT)

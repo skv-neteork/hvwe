@@ -286,3 +286,24 @@ def classify_camera_motion(
         "median_residual": round(med_res, 4),
         "n_samples": len(valid),
     }
+
+
+def resolve_fixed_camera_mode(
+    cam_motion_fixed: bool,
+    camera_env: str = "auto",
+    pose_mode: Optional[str] = None,
+) -> bool:
+    """Resolve whether the 2D-homography stationary-camera (CamRot) branch should run.
+
+    When external 6-DoF poses are supplied (`pose_mode == "pose_6dof"`), the runner
+    must NOT activate the 2D-homography fixed-camera branch (even if the camera
+    starts stationary for the first second): `UnifiedEyes` already transforms
+    camera-frame detections using the exact 6-DoF `(R_c2w, t_c2w)`, whereas
+    `FIXED=True` pre-rotates detections with `CamRot` and skips 6-DoF floor updates.
+    """
+    env = str(camera_env or "auto").strip().lower()
+    if env in ("fixed", "moving"):
+        return env == "fixed"
+    if str(pose_mode or "").strip().lower() == "pose_6dof":
+        return False
+    return bool(cam_motion_fixed)

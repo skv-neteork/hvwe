@@ -1037,3 +1037,21 @@ def test_focal_length_priority_depth_pro_beats_vp_and_fov_clamped():
 
     f, src = resolve_focal_length_px(f_default, W, H, depth_focal_px=None)
     assert src == "fov default" and abs(f - f_default) < 1e-6
+
+
+def test_resolve_fixed_camera_mode_disables_homography_on_6dof():
+    """6-DoF walkthroughs starting stationary must NOT activate the 2D-homography CamRot branch."""
+    from hvwe.camera_geom import resolve_fixed_camera_mode
+
+    # Standing-start 6-DoF walkthrough: 2D homography says fixed=True, but pose_6dof forces False
+    assert resolve_fixed_camera_mode(True, camera_env="auto", pose_mode="pose_6dof") is False
+    assert resolve_fixed_camera_mode(False, camera_env="auto", pose_mode="pose_6dof") is False
+
+    # 3-DoF IMU or monocular (no 6-DoF): respects 2D homography classifier
+    assert resolve_fixed_camera_mode(True, camera_env="auto", pose_mode="rotation_3dof") is True
+    assert resolve_fixed_camera_mode(True, camera_env="auto", pose_mode=None) is True
+    assert resolve_fixed_camera_mode(False, camera_env="auto", pose_mode=None) is False
+
+    # Explicit env override still wins
+    assert resolve_fixed_camera_mode(False, camera_env="fixed", pose_mode="pose_6dof") is True
+    assert resolve_fixed_camera_mode(True, camera_env="moving", pose_mode=None) is False
