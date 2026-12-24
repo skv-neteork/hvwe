@@ -217,8 +217,29 @@ class SleepReport:
         }
 
 
+_LABEL_SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("table", "desk", "coffee table", "dining table", "side table"),
+    ("sofa", "couch"),
+    ("cabinet", "wardrobe", "shelf", "dresser", "bookcase", "cupboard"),
+    ("cup", "mug"),
+    ("plant", "potted plant", "houseplant"),
+)
+_LABEL_TO_GROUP: Dict[str, str] = {
+    alias: group[0] for group in _LABEL_SYNONYM_GROUPS for alias in group
+}
+
+
 def _norm_label(label: str) -> str:
     return str(label or "").strip().lower()
+
+
+def _label_group(label: str) -> str:
+    n = _norm_label(label)
+    return _LABEL_TO_GROUP.get(n, n)
+
+
+def _labels_compatible(a: str, b: str) -> bool:
+    return _label_group(a) == _label_group(b)
 
 
 def _aabb_iou_3d(
@@ -1448,7 +1469,7 @@ class DeepSleepConsolidator:
             for li, lm in enumerate(existing):
                 lm_lbl = _norm_label(lm.label)
                 for oi, obj in enumerate(ep.objects):
-                    if _norm_label(obj.label) != lm_lbl:
+                    if not _labels_compatible(obj.label, lm_lbl):
                         continue
                     dist = float(np.linalg.norm(obj.xyz - lm.xyz))
                     comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
@@ -1457,7 +1478,9 @@ class DeepSleepConsolidator:
                     if (d_maha <= cfg.mahalanobis_thresh and dist <= cfg.max_match_dist_m) or (
                         iou >= cfg.iou_thresh and dist <= cfg.max_match_dist_m * 1.5
                     ):
-                        score = d_maha - iou
+                        # Small tie-breaker preferring exact label over synonym group match
+                        lbl_pen = 0.0 if _norm_label(obj.label) == lm_lbl else 0.15
+                        score = d_maha - iou + lbl_pen
                         candidates.append((score, li, oi))
 
         candidates.sort(key=lambda x: x[0])
@@ -1493,7 +1516,7 @@ class DeepSleepConsolidator:
                 continue
             for oi in unmatched_objs:
                 obj = ep.objects[oi]
-                if obj.visual_emb is None or _norm_label(obj.label) != _norm_label(lm.label):
+                if obj.visual_emb is None or not _labels_compatible(obj.label, lm.label):
                     continue
                 dist = float(np.linalg.norm(obj.xyz - lm.xyz))
                 if dist < cfg.moved_min_dist_m:
@@ -1545,11 +1568,11 @@ class DeepSleepConsolidator:
             rem_lms_by_lbl: Dict[str, List[int]] = {}
             for li in unmatched_lms:
                 if li not in moved_lms:
-                    rem_lms_by_lbl.setdefault(_norm_label(existing[li].label), []).append(li)
+                    rem_lms_by_lbl.setdefault(_label_group(existing[li].label), []).append(li)
             rem_objs_by_lbl: Dict[str, List[int]] = {}
             for oi in unmatched_objs:
                 if oi not in moved_objs:
-                    rem_objs_by_lbl.setdefault(_norm_label(ep.objects[oi].label), []).append(oi)
+                    rem_objs_by_lbl.setdefault(_label_group(ep.objects[oi].label), []).append(oi)
 
             for lbl, l_list in rem_lms_by_lbl.items():
                 o_list = rem_objs_by_lbl.get(lbl, [])

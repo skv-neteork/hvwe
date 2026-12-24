@@ -129,10 +129,11 @@ class PropertyMemory:
         db_path: str = ":memory:",
         min_instances_to_generalize: int = 3,
         auto_commit: bool = True,
+        conn: Optional[sqlite3.Connection] = None,
     ):
         self.db_path = db_path
         self.min_instances_to_generalize = max(2, int(min_instances_to_generalize))
-        self.db = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+        self.db = conn if conn is not None else sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         enable_wal(self.db)
         self.auto_commit = bool(auto_commit)
         self._dirty_writes = 0
@@ -766,7 +767,11 @@ class PropertyMemory:
         if self.db is None:
             return 0
         n = self._dirty_writes
-        if n > 0 or self.db.in_transaction:
+        try:
+            in_tx = bool(self.db.in_transaction)
+        except sqlite3.ProgrammingError:
+            return 0
+        if n > 0 or in_tx:
             self.db.commit()
             self._dirty_writes = 0
         return n

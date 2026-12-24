@@ -46,19 +46,20 @@ class RightHemisphere:
             db_path=memory_path,
             auto_commit=self.db_config.auto_commit_properties,
         )
-        self.world_history = WorldHistory(self.property_memory.conn, config=self.db_config)
+        self._shared_conn = self.property_memory.conn
+        self.world_history = WorldHistory(self._shared_conn, config=self.db_config)
         self.deep_sleep = DeepSleepConsolidator(
-            self.world_history.conn,
+            self._shared_conn,
             property_memory=self.property_memory,
             world_history=self.world_history,
         )
         self.bayesian_sleep = BayesianSleepCalibrator(sleep_config=self.deep_sleep.config)
         self.last_room_topology: Optional[dict] = None
-        self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
-        self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
+        self.core = HierarchicalVectorWorldEngine(db_path=memory_path, conn=self._shared_conn)
+        self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path, conn=self._shared_conn)
         self.ctrl = CognitiveController(
             self.core, self.loop, bridge=None,
-            horizon_steps=horizon_steps, dt=dt, db_path=memory_path
+            horizon_steps=horizon_steps, dt=dt, db_path=memory_path, conn=self._shared_conn
         )
         self.canvas = MentalCanvas(self.core, self.loop.laws, bridge=None, dt=0.02)
         self.tick = int(self.core.tick_counter)
@@ -69,7 +70,7 @@ class RightHemisphere:
         self.dynamometer = VirtualDynamometer(self.core, self.loop.laws)
         self.current_space_id: int = 1
         self._max_space_id: int = 1
-        self.hippocampus = TopologicalHippocampus(db_path=memory_path)
+        self.hippocampus = TopologicalHippocampus(db_path=memory_path, conn=self._shared_conn)
         from .physics_map import PlacePhysics
         self.physics_map = PlacePhysics(self.hippocampus.db)   # разреженно: записи только там, где физика отличается от умолчания
         self.observed_labels: Dict[int, str] = {}
@@ -79,7 +80,7 @@ class RightHemisphere:
         self._ema_vels: Dict[tuple, np.ndarray] = {}
         self.episode_roster: Dict[int, dict] = {}
         self.neural_field = NeuralField()
-        self.cortical_memory = CorticalPairMemory(db_path=memory_path, in_dim=vector_dim)
+        self.cortical_memory = CorticalPairMemory(db_path=memory_path, in_dim=vector_dim, conn=self._shared_conn)
         self.neural_field.attach_cortical(self.cortical_memory)
         self.workspace = MentalWorkspace(self)
         self.ctrl.limbic.neural_field = self.neural_field
@@ -1368,6 +1369,9 @@ class RightHemisphere:
         return self.world_history.checkout_at(commit_id_or_ts, scene_id=scene_id)
 
     def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         try:
             self._persist_instance_labels()
         except Exception:

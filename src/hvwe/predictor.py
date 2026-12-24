@@ -28,7 +28,7 @@ class ExperiencePredictor:
     - Сохраняет опыт на диск в SQLite и мгновенно восстанавливает после перезапуска.
     - Отсеивает случайные совпадения (шум) через prune_noise(), оставляя только реальные законы.
     """
-    def __init__(self, core, db_path: str = ":memory:", sim_analog: float = 0.74, k_generalize: int = 4):
+    def __init__(self, core, db_path: str = ":memory:", sim_analog: float = 0.74, k_generalize: int = 4, conn: Optional[sqlite3.Connection] = None):
         self.core = core
         self.sim_analog = sim_analog
         self.k_generalize = k_generalize
@@ -41,7 +41,7 @@ class ExperiencePredictor:
         self._mat_b: Optional[np.ndarray] = None
         self._dirty_matrix = True
 
-        self.db = sqlite3.connect(db_path, timeout=30.0)
+        self.db = conn if conn is not None else sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         self.db.execute('PRAGMA journal_mode=WAL;')
         self.db.execute('PRAGMA synchronous=NORMAL;')
         self._init_db()

@@ -192,6 +192,9 @@ class WorldObjectTrack:
     pos_history: Deque[Tuple[float, np.ndarray]] = field(default_factory=lambda: deque(maxlen=15))
     pending_anomalies: List[Tuple[float, np.ndarray, float]] = field(default_factory=list)
     last_predicted_flag: int = 0
+    shift_streak: int = 0
+    displaced_count: int = 0
+    static_anchor_pos: Optional[np.ndarray] = None
 
     @property
     def label(self) -> str:
@@ -302,6 +305,7 @@ class UnifiedEyes:
             "confirmed_promoted": 0,
             "glitches_rejected": 0,
             "surprises_accepted": 0,
+            "static_unlatched": 0,
             "tracker_switches_absorbed": 0,
             "confirmed_retired": 0,
         }
@@ -699,7 +703,14 @@ class UnifiedEyes:
                 dt_a = max(0.05, t2 - t1)
                 if float(np.linalg.norm(p2 - p1)) <= self._phys_limit(tr.label, dt_a, s1, s2):
                     self.stats["surprises_accepted"] += 1
+                    anchor = tr.static_anchor_pos if tr.static_anchor_pos is not None else tr.kf.pos
+                    if tr.is_static and float(np.linalg.norm(p2 - anchor)) >= 0.25:
+                        tr.static_lo = min(tr.static_lo, -2.5)
+                        tr.static_anchor_pos = None
+                        tr.displaced_count += 1
+                        self.stats["static_unlatched"] += 1
                     tr.kf.reset_pos(p2, s2)
+                    tr.shift_streak = 0
                     tr.pending_anomalies.clear()
                     tr.t_last_seen = t
                     tr.consecutive_misses = 0
@@ -728,6 +739,25 @@ class UnifiedEyes:
             tr.track_hints.add(det["track_hint"])
 
         eff_sigma = float(math.hypot(det["sigma"], self._cam_jitter_m))
+        # Sustained displacement detector for confirmed static objects (unlatches is_static on 3+ consistent shifted frames)
+        if tr.confirmed and tr.is_static:
+            if tr.static_anchor_pos is None:
+                tr.static_anchor_pos = tr.kf.pos.copy()
+            shift_gate = max(0.25, 2.5 * eff_sigma)
+            if float(np.linalg.norm(det["pos_w"] - tr.static_anchor_pos)) >= shift_gate:
+                tr.shift_streak += 1
+                if tr.shift_streak >= 3:
+                    tr.static_lo = min(tr.static_lo, -2.5)
+                    tr.static_anchor_pos = None
+                    tr.displaced_count += 1
+                    self.stats["static_unlatched"] += 1
+                    tr.kf.reset_pos(det["pos_w"], eff_sigma)
+                    tr.shift_streak = 0
+            else:
+                tr.shift_streak = 0
+        else:
+            tr.static_anchor_pos = None
+            tr.shift_streak = 0
         innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)

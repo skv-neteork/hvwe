@@ -296,3 +296,91 @@ def test_geometry_only_moved_landmark_rejects_far_outlier():
     rep = ds.consolidate_episode(ep2)
     moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
     assert moved == []
+
+
+def test_right_hemisphere_uses_single_shared_sqlite_connection():
+    """Hole #1 fix: RightHemisphere shares ONE sqlite3.Connection across all subsystems (incl. :memory:)."""
+    from hvwe.sdk import RightHemisphere
+
+    hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
+    conn = hemi._shared_conn
+    assert hemi.property_memory.conn is conn
+    assert hemi.world_history.conn is conn
+    assert hemi.deep_sleep.conn is conn
+    assert hemi.core.db is conn
+    assert hemi.loop.laws.db is conn
+    assert hemi.ctrl.predictor.db is conn
+    assert hemi.hippocampus.db is conn
+    assert hemi.cortical_memory._conn is conn
+    hemi.close()
+
+
+def test_cross_label_synonym_matching_desk_to_table():
+    """Hole #5 fix: DeepSleep matches moved furniture across synonyms (desk <-> table)."""
+    from hvwe.deep_sleep import DeepSleepConsolidator
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig(enable_alignment=False))
+    ep1 = EpisodeData(
+        episode_id="e1", space_id=1, timestamp=1.0,
+        objects=[EpisodeObject(label="desk", xyz=np.array([1.0, -0.5, 2.0]), size=np.array([0.8, 0.7, 0.6]))],
+        observed_bounds=([-3.0, -2.0, -3.0], [5.0, 2.0, 5.0]),
+    )
+    ep2 = EpisodeData(
+        episode_id="e2", space_id=1, timestamp=2.0,
+        objects=[EpisodeObject(label="table", xyz=np.array([2.2, -0.5, 2.0]), size=np.array([0.8, 0.7, 0.6]))],
+        observed_bounds=([-3.0, -2.0, -3.0], [5.0, 2.0, 5.0]),
+    )
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
+    assert len(moved) == 1
+    assert abs(moved[0]["shift_m"] - 1.2) < 0.05
+
+
+def test_unified_eyes_unlatches_static_on_sustained_kettle_move():
+    """v18 kettle finding: 1-frame depth glitch stays static, but 3+ shifted frames unlatch is_static."""
+    from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+
+    eyes = UnifiedEyes(UnifiedEyesConfig(fps=5.0, confirm_frames=3))
+    R = np.eye(3, dtype=np.float64)
+    cam_t = np.array([0.0, 1.1, 0.0], dtype=np.float64)
+    k_pos0 = np.array([0.2, -0.3, 1.5], dtype=np.float64)
+    k_he = np.array([0.10, 0.14, 0.10], dtype=np.float64)
+
+    # 8 stationary frames -> confirmed + latched is_static=True
+    for i in range(8):
+        eyes.step(FramePacket(
+            timestamp=i * 0.2,
+            detections=[Detection3D("kettle", k_pos0, k_he, confidence=0.85, track_hint=1, uncertainty_m=0.05)],
+            camera_pose_world=(R, cam_t),
+        ))
+    tr = next(iter(eyes.tracks.values()))
+    assert tr.confirmed is True
+    assert tr.is_static is True
+
+    # 1-frame glitch (+0.5m) then back -> must stay static
+    eyes.step(FramePacket(
+        timestamp=1.6,
+        detections=[Detection3D("kettle", k_pos0 + np.array([0.5, 0.0, 0.0]), k_he, confidence=0.85, track_hint=1, uncertainty_m=0.05)],
+        camera_pose_world=(R, cam_t),
+    ))
+    eyes.step(FramePacket(
+        timestamp=1.8,
+        detections=[Detection3D("kettle", k_pos0, k_he, confidence=0.85, track_hint=1, uncertainty_m=0.05)],
+        camera_pose_world=(R, cam_t),
+    ))
+    assert tr.is_static is True
+
+    # 4 consecutive frames moved +0.55m -> must unlatch is_static and track new position
+    k_pos1 = k_pos0 + np.array([0.55, 0.0, 0.0])
+    for j in range(4):
+        eyes.step(FramePacket(
+            timestamp=2.0 + j * 0.2,
+            detections=[Detection3D("kettle", k_pos1, k_he, confidence=0.85, track_hint=1, uncertainty_m=0.05)],
+            camera_pose_world=(R, cam_t),
+        ))
+    assert eyes.stats["static_unlatched"] >= 1
+    assert tr.displaced_count >= 1
+    assert tr.is_static is False
+    assert float(np.linalg.norm(tr.kf.pos - (cam_t + k_pos1))) < 0.25

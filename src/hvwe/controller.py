@@ -13,7 +13,7 @@ from .limbic import LimbicEngine
 
 
 class CognitiveController:
-    def __init__(self, core, loop, bridge, llm_oracle=None, horizon_steps: int = 5, dt: float = 0.05, db_path: str = ":memory:"):
+    def __init__(self, core, loop, bridge, llm_oracle=None, horizon_steps: int = 5, dt: float = 0.05, db_path: str = ":memory:", conn=None):
         self.core = core
         self.loop = loop
         self.bridge = bridge
@@ -22,7 +22,7 @@ class CognitiveController:
         self.space.law_db = loop.laws
         self.causal = CausalEngine(core)
         self.social = SocialEngine(core)
-        self.predictor = ExperiencePredictor(core, db_path=db_path)
+        self.predictor = ExperiencePredictor(core, db_path=db_path, conn=conn)
         self.afford = AffordanceEngine(core)
         self.imagination = ImaginationEngine(core, social=self.social, floor_y=0.0)
         self.tasks = None

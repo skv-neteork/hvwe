@@ -12,11 +12,8 @@ import os, io, sys, glob, json, time, math, base64, tarfile, subprocess, gc, re,
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 E = os.environ.get
 DRY = E('HVWE_DRY', '0') == '1'
-BASE = E('HVWE_OUT', '/content/drive/MyDrive/hvwe_vsibench')
-if BASE.startswith('/content/drive') and not os.path.isdir('/content/drive/MyDrive'):
-    from google.colab import drive
-    drive.mount('/content/drive')
-WORK = E('HVWE_WORK', '/content/hvwe_vsi_work')
+BASE = E('HVWE_OUT', '/tmp/hvwe_out')
+WORK = E('HVWE_WORK', '/tmp/hvwe_work')
 os.makedirs(WORK, exist_ok=True)
 T0 = time.time()
 
@@ -50,24 +47,13 @@ OUT = os.path.join(BASE, 'eyes3', _stem + (f'_s{VSTART:g}' if VSTART else '') + 
 os.makedirs(OUT, exist_ok=True)
 
 
-def has(mod):
-    return subprocess.run([sys.executable, '-c', 'import ' + mod], capture_output=True).returncode == 0
-
-
-if E('HVWE_NO_PIP', '0') != '1':
-    for mod, spec in (('ultralytics', 'ultralytics'), ('transformers', 'transformers'), ('lap', 'lap')):
-        if not has(mod):
-            log('ставлю', spec); subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', spec], check=True)
-    if not has('clip'):
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'git+https://github.com/ultralytics/CLIP.git'], check=True)
-
 import numpy as np
 import cv2
 import torch
 
 DEV = 'cuda' if torch.cuda.is_available() else 'cpu'
 if DEV == 'cpu' and not DRY:
-    raise SystemExit('Нет GPU. Среда выполнения -> Сменить тип среды -> T4 GPU.')
+    raise SystemExit('GPU (CUDA) is required for eyes_runner unless HVWE_DRY=1.')
 for _n, _v in list(globals().items()):                       # модели прошлого %run в этом сеансе — прочь из памяти
     if not _n.startswith('_') and (isinstance(_v, torch.nn.Module) or (type(_v).__module__ or '').split('.')[0] in ('ultralytics', 'transformers')):
         del globals()[_n]

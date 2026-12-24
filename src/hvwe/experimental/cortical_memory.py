@@ -14,7 +14,7 @@ from ..spatial_hash import query_pairs_radius
 
 
 class CorticalPairMemory:
-    def __init__(self, db_path: str = ":memory:", dim: int = 64, in_dim: int = 512, seed: int = 42):
+    def __init__(self, db_path: str = ":memory:", dim: int = 64, in_dim: int = 512, seed: int = 42, conn: Optional[sqlite3.Connection] = None):
         self.db_path = db_path
         self.dim = int(dim)
         self.in_dim = int(in_dim)
@@ -39,7 +39,7 @@ class CorticalPairMemory:
         self._novel_queue: List[dict] = []
         self._dirty: bool = False
 
-        self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        self._conn = conn if conn is not None else sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         if self.db_path != ":memory:":
             try:
                 self._conn.execute("PRAGMA journal_mode=WAL")
