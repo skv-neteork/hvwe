@@ -227,3 +227,72 @@ def test_unexplained_residual_emits_ticket_without_mutating_code():
     assert tk.mean_error_m >= 0.60
     rows = conn.execute("SELECT context_key, action FROM deep_sleep_residual_tickets").fetchall()
     assert rows == [("mode:depth_none|space:2", "inspect_core_mechanism_pr")]
+
+
+def test_right_hemisphere_sleep_consolidate_wires_bayesian_sleep_and_topology(tmp_path):
+    """RightHemisphere.sleep_consolidate() automatically runs DeepSleep + BayesianSleep + room_topology."""
+    from hvwe.sdk import RightHemisphere
+
+    db_path = str(tmp_path / "hemi_b2.db")
+    hemi = RightHemisphere(memory_path=db_path, lightweight=True)
+    hemi.deep_sleep.config.enable_alignment = False
+
+    # Simple 2-room wall/floor structure + 4 visits with small bias/tight noise
+    vs = 0.2
+    wall_pts, floor_pts = [], []
+    for x in np.arange(0.0, 4.0 + 1e-6, vs):
+        for z in np.arange(0.0, 4.0 + 1e-6, vs):
+            if x <= 0.21 or x >= 3.79 or z <= 0.21 or z >= 3.79:
+                wall_pts.append([x, z])
+            else:
+                floor_pts.append([x, z])
+    wall_arr = np.asarray(wall_pts, dtype=np.float64)
+    floor_arr = np.asarray(floor_pts, dtype=np.float64)
+
+    rng = np.random.default_rng(7)
+    eps = [
+        EpisodeData(
+            episode_id="v1", space_id=1, timestamp=10.0,
+            objects=_make_static_room_objects(),
+            wall_xz=wall_arr, floor_xz=floor_arr, geometry_mode="pose_6dof",
+        )
+    ]
+    for i in range(2, 5):
+        eps.append(
+            EpisodeData(
+                episode_id=f"v{i}", space_id=1, timestamp=10.0 + i * 30.0,
+                objects=_make_static_room_objects(bias_xyz=(0.06, -0.02, 0.04), noise_std=0.02, rng=rng),
+                wall_xz=wall_arr, floor_xz=floor_arr, geometry_mode="pose_6dof",
+            )
+        )
+
+    out = hemi.sleep_consolidate(episodes=eps)
+    assert out["deep_sleep"] is not None
+    assert out["bayesian_sleep"] is not None
+    assert out["room_topology"] is not None
+    assert out["room_topology"]["n_rooms"] == 1
+    assert hemi.last_room_topology["n_rooms"] == 1
+    cal = hemi.get_sensor_calibration(space_id=1, geometry_mode="pose_6dof")
+    assert cal.sigma_m > 0.0
+
+
+def test_geometry_only_moved_landmark_rejects_far_outlier():
+    """Geometry-only 1-to-1 MOVED_LANDMARK rejects >3.5m outliers without visual embeddings."""
+    from hvwe.deep_sleep import DeepSleepConsolidator
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn, config=DeepSleepConfig(enable_alignment=False, moved_max_geom_dist_m=3.5))
+    ep1 = EpisodeData(
+        episode_id="e1", space_id=1, timestamp=1.0,
+        objects=[EpisodeObject(label="chair", xyz=np.array([1.0, -0.8, 0.8]))],
+        observed_bounds=([-5.0, -3.0, -5.0], [6.0, 3.0, 6.0]),
+    )
+    ep2 = EpisodeData(
+        episode_id="e2", space_id=1, timestamp=2.0,
+        objects=[EpisodeObject(label="chair", xyz=np.array([5.2, -0.8, 0.8]))],  # 4.2m outlier
+        observed_bounds=([-5.0, -3.0, -5.0], [6.0, 3.0, 6.0]),
+    )
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
+    assert moved == []

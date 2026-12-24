@@ -32,6 +32,7 @@ UNIVERSAL_VOCAB: Tuple[str, ...] = (
     "person",
     "car", "truck", "bus", "bicycle", "motorcycle",
     "chair", "table", "desk", "sofa", "cabinet", "door",
+    "potted plant", "kettle", "cup", "laptop",
     "backpack", "handbag", "bottle", "tv", "bench", "box", "trash can",
     "cat", "dog", "bird",
 )

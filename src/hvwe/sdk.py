@@ -19,6 +19,8 @@ from .property_memory import PropertyMemory
 from .world_history import WorldDBConfig, WorldHistory
 from .geometry_mode import GeometryMode
 from .deep_sleep import DeepSleepConsolidator, EpisodeData
+from .bayesian_sleep import BayesianSleepCalibrator, ContextCalibration, load_calibrations
+from .room_topology import segment_rooms_from_structure
 
 import logging as _logging
 _log = _logging.getLogger(__name__)
@@ -50,6 +52,8 @@ class RightHemisphere:
             property_memory=self.property_memory,
             world_history=self.world_history,
         )
+        self.bayesian_sleep = BayesianSleepCalibrator(sleep_config=self.deep_sleep.config)
+        self.last_room_topology: Optional[dict] = None
         self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
         self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
         self.ctrl = CognitiveController(
@@ -945,15 +949,67 @@ class RightHemisphere:
         )
         self.property_memory.prune_stale(ttl_sec=self.db_config.unconfirmed_ttl_sec)
         deep_sleep_res = None
+        bayesian_sleep_res = None
+        room_topology_res = None
         if episodes is not None:
             if isinstance(episodes, EpisodeData):
+                ep_list = [episodes]
                 deep_sleep_res = self.deep_sleep.consolidate_episode(episodes).to_dict()
             else:
-                deep_sleep_res = self.deep_sleep.consolidate_episodes(list(episodes)).to_dict()
+                ep_list = list(episodes)
+                deep_sleep_res = self.deep_sleep.consolidate_episodes(ep_list).to_dict()
+            if len(ep_list) >= 2:
+                bayesian_sleep_res = self.bayesian_sleep.calibrate_and_gate(
+                    ep_list, self.world_history.conn
+                ).to_dict()
+            if ep_list:
+                last_ep = ep_list[-1]
+                if last_ep.wall_xz is not None and last_ep.floor_xz is not None and len(last_ep.floor_xz) > 0:
+                    room_topology_res = self.segment_rooms(
+                        wall_xz=last_ep.wall_xz,
+                        floor_xz=last_ep.floor_xz,
+                        voxel_size_m=float(last_ep.voxel_size_m or 0.2),
+                        camera_trajectory=last_ep.camera_trajectory,
+                        objects=[
+                            {"id": getattr(o, "external_ref", i), "xyz": o.xyz.tolist()}
+                            for i, o in enumerate(last_ep.objects)
+                        ],
+                    )
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
                 "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed,
-                "cortical_batch_reviewed": cortical_batch_reviewed, "deep_sleep": deep_sleep_res}
+                "cortical_batch_reviewed": cortical_batch_reviewed, "deep_sleep": deep_sleep_res,
+                "bayesian_sleep": bayesian_sleep_res, "room_topology": room_topology_res}
+
+    def get_sensor_calibration(
+        self,
+        space_id: Optional[int] = None,
+        geometry_mode: Optional[str] = None,
+    ) -> ContextCalibration:
+        """Return the active hierarchical (delta_xyz, sigma_m) calibration from SQLite."""
+        sid = int(self.current_space_id if space_id is None else space_id)
+        mode = str(geometry_mode if geometry_mode is not None else self.geometry_mode.value)
+        cals = load_calibrations(self.world_history.conn)
+        return self.bayesian_sleep.lookup_calibration(cals, mode, sid)
+
+    def segment_rooms(
+        self,
+        wall_xz,
+        floor_xz,
+        voxel_size_m: float = 0.2,
+        camera_trajectory=None,
+        objects=None,
+    ) -> dict:
+        """Run pure-NumPy 2D geometric room, portal, and shared-wall segmentation."""
+        res = segment_rooms_from_structure(
+            wall_xz=wall_xz,
+            floor_xz=floor_xz,
+            voxel_size_m=voxel_size_m,
+            camera_trajectory=camera_trajectory,
+            objects=objects,
+        ).to_dict()
+        self.last_room_topology = res
+        return res
 
 
 

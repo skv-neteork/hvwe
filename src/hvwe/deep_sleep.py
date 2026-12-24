@@ -28,6 +28,7 @@ class DeepSleepConfig:
     sigma_min_m: float = 0.03
     default_sigma_m: float = 0.25
     moved_min_dist_m: float = 0.35
+    moved_max_geom_dist_m: float = 3.5
     moved_visual_cos_thresh: float = 0.75
     static_presence_thresh: float = 0.65
     static_stability_thresh: float = 0.70
@@ -1561,7 +1562,7 @@ class DeepSleepConsolidator:
                     if lm.visual_emb is not None and obj.visual_emb is not None:
                         continue
                     dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                    if dist >= cfg.moved_min_dist_m and self._is_position_observed(lm.xyz, ep):
+                    if cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep):
                         moved_lms.add(li)
                         moved_objs.add(oi)
                         old_xyz = lm.xyz.copy()
