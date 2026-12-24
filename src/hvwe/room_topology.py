@@ -1,0 +1,489 @@
+"""Pure-NumPy 2D geometric room, portal, and shared-wall segmentation for HVWE.
+
+Extracts topological rooms, traversable portals (doorways / corridor bottlenecks),
+shared walls between adjacent rooms, and camera room-transition sequences directly
+from ``StructuralMap`` 2D ``wall_xz`` and ``floor_xz`` occupancy grids — zero
+external vision/scipy dependencies and zero hardcoded scene rules.
+"""
+from __future__ import annotations
+
+import collections
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+@dataclass
+class RoomTopologyConfig:
+    """Universal geometric parameters for 2D room/portal segmentation."""
+
+    voxel_size_m: float = 0.2
+    core_thresholds_m: Tuple[float, ...] = (0.75, 0.65, 0.55, 0.45)
+    min_core_area_m2: float = 0.40
+    min_room_area_m2: float = 1.60
+    corridor_max_half_width_m: float = 0.60
+    shared_wall_probe_cells: int = 2
+    min_shared_wall_cells: int = 4
+    traj_reach_dilation_cells: int = 2
+    traj_max_dist_m: float = 4.5
+
+
+@dataclass
+class GeometricRoom:
+    """One segmented room or corridor region in world XZ."""
+
+    room_id: int
+    kind: str  # "room" | "corridor"
+    area_m2: float
+    center_xz: Tuple[float, float]
+    bounds_xz: Tuple[float, float, float, float]  # (min_x, min_z, max_x, max_z)
+    max_half_width_m: float
+    object_ids: List[Any] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "room_id": int(self.room_id),
+            "kind": self.kind,
+            "area_m2": round(float(self.area_m2), 2),
+            "center_xz": [round(float(self.center_xz[0]), 3), round(float(self.center_xz[1]), 3)],
+            "bounds_xz": [round(float(v), 3) for v in self.bounds_xz],
+            "max_half_width_m": round(float(self.max_half_width_m), 3),
+            "object_ids": list(self.object_ids),
+        }
+
+
+@dataclass
+class RoomPortal:
+    """Traversable doorway / bottleneck connecting two adjacent rooms."""
+
+    room_a: int
+    room_b: int
+    center_xz: Tuple[float, float]
+    width_m: float
+    n_cells: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "room_a": int(self.room_a),
+            "room_b": int(self.room_b),
+            "center_xz": [round(float(self.center_xz[0]), 3), round(float(self.center_xz[1]), 3)],
+            "width_m": round(float(self.width_m), 3),
+            "n_cells": int(self.n_cells),
+        }
+
+
+@dataclass
+class SharedWall:
+    """Wall segment separating two distinct rooms."""
+
+    room_a: int
+    room_b: int
+    center_xz: Tuple[float, float]
+    length_m: float
+    n_cells: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "room_a": int(self.room_a),
+            "room_b": int(self.room_b),
+            "center_xz": [round(float(self.center_xz[0]), 3), round(float(self.center_xz[1]), 3)],
+            "length_m": round(float(self.length_m), 3),
+            "n_cells": int(self.n_cells),
+        }
+
+
+@dataclass
+class RoomTopologyResult:
+    """Complete 2D geometric room topology extracted from a scene."""
+
+    rooms: List[GeometricRoom] = field(default_factory=list)
+    portals: List[RoomPortal] = field(default_factory=list)
+    shared_walls: List[SharedWall] = field(default_factory=list)
+    trajectory_transitions: List[Dict[str, Any]] = field(default_factory=list)
+    selected_core_thresh_m: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "n_rooms": len(self.rooms),
+            "rooms": [r.to_dict() for r in self.rooms],
+            "portals": [p.to_dict() for p in self.portals],
+            "shared_walls": [w.to_dict() for w in self.shared_walls],
+            "trajectory_transitions": list(self.trajectory_transitions),
+            "selected_core_thresh_m": round(float(self.selected_core_thresh_m), 3),
+        }
+
+
+# ------------------------------------------------------------------ pure-NumPy grid ops
+
+
+def _chamfer_distance_m(free_mask: np.ndarray, voxel_size_m: float) -> np.ndarray:
+    """Fast 2-pass 3x3 chamfer distance transform (in meters) from non-free cells."""
+    h, w = free_mask.shape
+    inf = 1e6
+    d = np.where(free_mask, inf, 0.0).astype(np.float64)
+    # Border cells outside grid act as unknown obstacles
+    # Forward pass
+    for r in range(h):
+        for c in range(w):
+            if d[r, c] == 0.0:
+                continue
+            v = d[r, c]
+            if r == 0 or c == 0 or r == h - 1 or c == w - 1:
+                v = min(v, 1.0)
+            if r > 0:
+                v = min(v, d[r - 1, c] + 1.0)
+                if c > 0:
+                    v = min(v, d[r - 1, c - 1] + 1.41421356)
+                if c + 1 < w:
+                    v = min(v, d[r - 1, c + 1] + 1.41421356)
+            if c > 0:
+                v = min(v, d[r, c - 1] + 1.0)
+            d[r, c] = v
+    # Backward pass
+    for r in range(h - 1, -1, -1):
+        for c in range(w - 1, -1, -1):
+            if d[r, c] == 0.0:
+                continue
+            v = d[r, c]
+            if r + 1 < h:
+                v = min(v, d[r + 1, c] + 1.0)
+                if c > 0:
+                    v = min(v, d[r + 1, c - 1] + 1.41421356)
+                if c + 1 < w:
+                    v = min(v, d[r + 1, c + 1] + 1.41421356)
+            if c + 1 < w:
+                v = min(v, d[r, c + 1] + 1.0)
+            d[r, c] = v
+    return d * float(voxel_size_m)
+
+
+def _connected_components_4(mask: np.ndarray) -> Tuple[np.ndarray, int]:
+    """4-connected component labeling on a 2D bool mask (pure Python/NumPy)."""
+    h, w = mask.shape
+    labels = np.zeros((h, w), dtype=np.int32)
+    cur = 0
+    for r in range(h):
+        for c in range(w):
+            if not mask[r, c] or labels[r, c] != 0:
+                continue
+            cur += 1
+            q = collections.deque([(r, c)])
+            labels[r, c] = cur
+            while q:
+                rr, cc = q.popleft()
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = rr + dr, cc + dc
+                    if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and labels[nr, nc] == 0:
+                        labels[nr, nc] = cur
+                        q.append((nr, nc))
+    return labels, cur
+
+
+def _watershed_bfs(free_mask: np.ndarray, seed_labels: np.ndarray) -> np.ndarray:
+    """Multi-source geodesic BFS expanding seed room labels across free_mask."""
+    h, w = free_mask.shape
+    out = seed_labels.copy()
+    q = collections.deque()
+    sr, sc = np.nonzero(out > 0)
+    for r, c in zip(sr.tolist(), sc.tolist()):
+        q.append((r, c))
+    while q:
+        rr, cc = q.popleft()
+        lab = out[rr, cc]
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = rr + dr, cc + dc
+            if 0 <= nr < h and 0 <= nc < w and free_mask[nr, nc] and out[nr, nc] == 0:
+                out[nr, nc] = lab
+                q.append((nr, nc))
+    return out
+
+
+def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0:
+        return mask.copy()
+    h, w = mask.shape
+    out = mask.copy()
+    for _ in range(radius):
+        nxt = out.copy()
+        nxt[1:, :] |= out[:-1, :]
+        nxt[:-1, :] |= out[1:, :]
+        nxt[:, 1:] |= out[:, :-1]
+        nxt[:, :-1] |= out[:, 1:]
+        out = nxt
+    return out
+
+
+# ------------------------------------------------------------------ main entry point
+
+
+def segment_rooms_from_structure(
+    wall_xz: Sequence[Sequence[float]],
+    floor_xz: Sequence[Sequence[float]],
+    voxel_size_m: float = 0.2,
+    camera_trajectory: Optional[Sequence[Sequence[float]]] = None,
+    objects: Optional[Sequence[Dict[str, Any]]] = None,
+    config: Optional[RoomTopologyConfig] = None,
+) -> RoomTopologyResult:
+    """Segment a 2D occupancy map into rooms, corridors, portals, and shared walls."""
+    cfg = config or RoomTopologyConfig(voxel_size_m=voxel_size_m)
+    vs = max(0.05, float(voxel_size_m or cfg.voxel_size_m))
+    cell_area = vs * vs
+
+    w_arr = np.asarray(wall_xz, dtype=np.float64).reshape(-1, 2) if len(wall_xz) else np.zeros((0, 2))
+    f_arr = np.asarray(floor_xz, dtype=np.float64).reshape(-1, 2) if len(floor_xz) else np.zeros((0, 2))
+    if len(f_arr) == 0:
+        return RoomTopologyResult()
+
+    all_pts = np.vstack([w_arr, f_arr]) if len(w_arr) else f_arr
+    min_x, min_z = float(all_pts[:, 0].min()) - vs, float(all_pts[:, 1].min()) - vs
+    max_x, max_z = float(all_pts[:, 0].max()) + vs, float(all_pts[:, 1].max()) + vs
+    nx = int(round((max_x - min_x) / vs)) + 2
+    nz = int(round((max_z - min_z) / vs)) + 2
+
+    def _to_rc(pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        c = np.clip(np.rint((pts[:, 0] - min_x) / vs).astype(np.int32), 0, nx - 1)
+        r = np.clip(np.rint((pts[:, 1] - min_z) / vs).astype(np.int32), 0, nz - 1)
+        return r, c
+
+    def _rc_to_xz(r: float, c: float) -> Tuple[float, float]:
+        return (min_x + c * vs, min_z + r * vs)
+
+    wall_mask = np.zeros((nz, nx), dtype=bool)
+    if len(w_arr):
+        wr, wc = _to_rc(w_arr)
+        wall_mask[wr, wc] = True
+
+    free_mask = np.zeros((nz, nx), dtype=bool)
+    fr, fc = _to_rc(f_arr)
+    free_mask[fr, fc] = True
+    free_mask &= ~wall_mask
+
+    # Filter free_mask to regions reachable near the camera trajectory (drops distant outdoor/window rays)
+    traj_arr = np.zeros((0, 3), dtype=np.float64)  # (t, x, z)
+    if camera_trajectory is not None and len(camera_trajectory):
+        raw_tr = np.asarray(camera_trajectory, dtype=np.float64)
+        if raw_tr.ndim == 2 and raw_tr.shape[1] >= 4:
+            traj_arr = raw_tr[:, [0, 1, 3]]
+        elif raw_tr.ndim == 2 and raw_tr.shape[1] == 2:
+            traj_arr = np.column_stack([np.arange(len(raw_tr), dtype=np.float64), raw_tr])
+        if len(traj_arr):
+            tr_r, tr_c = _to_rc(traj_arr[:, 1:3])
+            traj_seed = np.zeros((nz, nx), dtype=bool)
+            traj_seed[tr_r, tr_c] = True
+            # Ensure camera path itself is traversable and clip far-away window/hallway tails
+            traj_near = _dilate_mask(traj_seed, max(1, int(round(cfg.traj_max_dist_m / vs))))
+            free_mask &= traj_near
+            free_mask |= (traj_seed & ~wall_mask)
+            cc_all, _ = _connected_components_4(free_mask)
+            seed_dil = _dilate_mask(traj_seed, cfg.traj_reach_dilation_cells)
+            reachable_ids = set(np.unique(cc_all[seed_dil & (cc_all > 0)]).tolist())
+            if reachable_ids:
+                keep = np.isin(cc_all, list(reachable_ids))
+                free_mask &= keep
+
+    if not np.any(free_mask):
+        return RoomTopologyResult()
+
+    dist_m = _chamfer_distance_m(free_mask, vs)
+    min_core_cells = max(2, int(round(cfg.min_core_area_m2 / cell_area)))
+    min_room_cells = max(4, int(round(cfg.min_room_area_m2 / cell_area)))
+
+    # Select cleanest bottleneck threshold yielding valid room cores
+    best_labels: Optional[np.ndarray] = None
+    best_count = 0
+    best_thresh = cfg.core_thresholds_m[-1]
+
+    for thresh in cfg.core_thresholds_m:
+        core_mask = free_mask & (dist_m >= float(thresh))
+        core_cc, n_cc = _connected_components_4(core_mask)
+        if n_cc == 0:
+            continue
+        seeds = np.zeros_like(core_cc)
+        kept_id = 0
+        for cid in range(1, n_cc + 1):
+            if int(np.sum(core_cc == cid)) >= min_core_cells:
+                kept_id += 1
+                seeds[core_cc == cid] = kept_id
+        if kept_id == 0:
+            continue
+        ws = _watershed_bfs(free_mask, seeds)
+        # Count substantial rooms
+        valid_rooms = sum(1 for rid in range(1, kept_id + 1) if int(np.sum(ws == rid)) >= min_room_cells)
+        if valid_rooms > best_count:
+            best_count = valid_rooms
+            best_labels = ws
+            best_thresh = float(thresh)
+
+    if best_labels is None or best_count == 0:
+        # Single-room fallback
+        best_labels = np.where(free_mask, 1, 0).astype(np.int32)
+        best_thresh = 0.0
+
+    # Merge tiny regions (< min_room_cells) into their most-connected neighbor
+    room_ids = sorted(int(x) for x in np.unique(best_labels) if x > 0)
+    if len(room_ids) > 1:
+        for rid in list(room_ids):
+            rm = best_labels == rid
+            if int(np.sum(rm)) >= min_room_cells:
+                continue
+            neigh = _dilate_mask(rm, 1) & (best_labels > 0) & (~rm)
+            vals, counts = np.unique(best_labels[neigh], return_counts=True)
+            if len(vals):
+                target = int(vals[int(np.argmax(counts))])
+                best_labels[rm] = target
+
+    # Re-index room IDs cleanly 1..K (ordered by area descending)
+    raw_ids = [int(x) for x in np.unique(best_labels) if x > 0]
+    raw_ids.sort(key=lambda rid: int(np.sum(best_labels == rid)), reverse=True)
+    remap = {old: new for new, old in enumerate(raw_ids, start=1)}
+    labels = np.zeros_like(best_labels)
+    for old, new in remap.items():
+        labels[best_labels == old] = new
+
+    # Build GeometricRoom summaries
+    rooms: List[GeometricRoom] = []
+    for rid in range(1, len(raw_ids) + 1):
+        rr, cc = np.nonzero(labels == rid)
+        area = float(len(rr) * cell_area)
+        cx, cz = _rc_to_xz(float(np.mean(rr)), float(np.mean(cc)))
+        b_min_x, b_min_z = _rc_to_xz(float(rr.min()), float(cc.min()))
+        b_max_x, b_max_z = _rc_to_xz(float(rr.max()), float(cc.max()))
+        max_hw = float(np.max(dist_m[rr, cc])) if len(rr) else 0.0
+        kind = "corridor" if max_hw < cfg.corridor_max_half_width_m else "room"
+        rooms.append(
+            GeometricRoom(
+                room_id=rid,
+                kind=kind,
+                area_m2=area,
+                center_xz=(cx, cz),
+                bounds_xz=(b_min_x, b_min_z, b_max_x, b_max_z),
+                max_half_width_m=max_hw,
+            )
+        )
+
+    # Extract Portals (4-adjacent traversable boundary between distinct rooms)
+    portal_cells: Dict[Tuple[int, int], List[Tuple[float, float]]] = collections.defaultdict(list)
+    for r in range(nz):
+        for c in range(nx):
+            la = int(labels[r, c])
+            if la == 0:
+                continue
+            for dr, dc in ((0, 1), (1, 0)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < nz and 0 <= nc < nx:
+                    lb = int(labels[nr, nc])
+                    if lb > 0 and lb != la:
+                        pair = (min(la, lb), max(la, lb))
+                        portal_cells[pair].append(_rc_to_xz(0.5 * (r + nr), 0.5 * (c + nc)))
+
+    portals: List[RoomPortal] = []
+    for (ra, rb), pts_p in sorted(portal_cells.items()):
+        p_arr = np.asarray(pts_p, dtype=np.float64)
+        span = float(np.linalg.norm(p_arr.max(axis=0) - p_arr.min(axis=0))) + vs
+        portals.append(
+            RoomPortal(
+                room_a=ra,
+                room_b=rb,
+                center_xz=(float(p_arr[:, 0].mean()), float(p_arr[:, 1].mean())),
+                width_m=span,
+                n_cells=len(pts_p),
+            )
+        )
+
+    # Extract Shared Walls (wall cells touching >=2 distinct rooms within probe radius)
+    wall_pair_cells: Dict[Tuple[int, int], List[Tuple[float, float]]] = collections.defaultdict(list)
+    probe = max(1, int(cfg.shared_wall_probe_cells))
+    wr_idx, wc_idx = np.nonzero(wall_mask)
+    for r, c in zip(wr_idx.tolist(), wc_idx.tolist()):
+        r0, r1 = max(0, r - probe), min(nz, r + probe + 1)
+        c0, c1 = max(0, c - probe), min(nx, c + probe + 1)
+        adj = sorted(int(x) for x in np.unique(labels[r0:r1, c0:c1]) if x > 0)
+        if len(adj) >= 2:
+            for i in range(len(adj)):
+                for j in range(i + 1, len(adj)):
+                    wall_pair_cells[(adj[i], adj[j])].append(_rc_to_xz(float(r), float(c)))
+
+    shared_walls: List[SharedWall] = []
+    for (ra, rb), pts_w in sorted(wall_pair_cells.items()):
+        if len(pts_w) < cfg.min_shared_wall_cells:
+            continue
+        wa = np.asarray(pts_w, dtype=np.float64)
+        length = float(np.linalg.norm(wa.max(axis=0) - wa.min(axis=0))) + vs
+        shared_walls.append(
+            SharedWall(
+                room_a=ra,
+                room_b=rb,
+                center_xz=(float(wa[:, 0].mean()), float(wa[:, 1].mean())),
+                length_m=length,
+                n_cells=len(pts_w),
+            )
+        )
+
+    # Assign objects to nearest room cell
+    room_by_id = {rm.room_id: rm for rm in rooms}
+    if objects:
+        free_r, free_c = np.nonzero(labels > 0)
+        free_xz = np.column_stack([min_x + free_c * vs, min_z + free_r * vs])
+        free_labs = labels[free_r, free_c]
+        for obj in objects:
+            xyz = obj.get("xyz") if isinstance(obj, dict) else getattr(obj, "xyz", None)
+            oid = obj.get("id", obj.get("obj_id")) if isinstance(obj, dict) else getattr(obj, "id", None)
+            if xyz is None or len(xyz) < 3 or len(free_xz) == 0:
+                continue
+            q = np.array([float(xyz[0]), float(xyz[2])], dtype=np.float64)
+            idx = int(np.argmin(np.sum((free_xz - q) ** 2, axis=1)))
+            rid = int(free_labs[idx])
+            if rid in room_by_id:
+                room_by_id[rid].object_ids.append(oid)
+
+    # Extract camera room transitions along trajectory
+    transitions: List[Dict[str, Any]] = []
+    if len(traj_arr):
+        prev_rid: Optional[int] = None
+        for row in traj_arr:
+            t_s, tx, tz = float(row[0]), float(row[1]), float(row[2])
+            rr, cc = _to_rc(np.array([[tx, tz]]))
+            rid = int(labels[rr[0], cc[0]])
+            if rid == 0:
+                continue
+            if prev_rid is not None and rid != prev_rid:
+                transitions.append(
+                    {
+                        "t": round(t_s, 2),
+                        "from_room": int(prev_rid),
+                        "to_room": int(rid),
+                        "xz": [round(tx, 3), round(tz, 3)],
+                    }
+                )
+            prev_rid = rid
+
+    # If trajectory crossed between two rooms whose free_mask pinched at a narrow doorway,
+    # synthesize a portal from the observed trajectory crossing points.
+    existing_portal_pairs = {(p.room_a, p.room_b) for p in portals}
+    traj_pair_pts: Dict[Tuple[int, int], List[Tuple[float, float]]] = collections.defaultdict(list)
+    for tr in transitions:
+        ra, rb = min(tr["from_room"], tr["to_room"]), max(tr["from_room"], tr["to_room"])
+        if (ra, rb) not in existing_portal_pairs:
+            traj_pair_pts[(ra, rb)].append((float(tr["xz"][0]), float(tr["xz"][1])))
+    for (ra, rb), pts_t in sorted(traj_pair_pts.items()):
+        pa = np.asarray(pts_t, dtype=np.float64)
+        span = float(np.linalg.norm(pa.max(axis=0) - pa.min(axis=0))) + vs
+        portals.append(
+            RoomPortal(
+                room_a=ra,
+                room_b=rb,
+                center_xz=(float(pa[:, 0].mean()), float(pa[:, 1].mean())),
+                width_m=span,
+                n_cells=len(pts_t),
+            )
+        )
+
+    return RoomTopologyResult(
+        rooms=rooms,
+        portals=portals,
+        shared_walls=shared_walls,
+        trajectory_transitions=transitions,
+        selected_core_thresh_m=best_thresh,
+    )
