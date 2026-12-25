@@ -90,9 +90,11 @@ class UnexplainedResidualTicket:
     sample_episode_ids: List[str] = field(default_factory=list)
     recommended_action: str = "inspect_core_mechanism_pr"
     created_ts: float = field(default_factory=time.time)
+    room_breakdown: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    worst_room_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "context_key": self.context_key,
             "mean_surprise": round(float(self.mean_surprise), 4),
             "mean_error_m": round(float(self.mean_error_m), 4),
@@ -101,6 +103,11 @@ class UnexplainedResidualTicket:
             "recommended_action": self.recommended_action,
             "created_ts": float(self.created_ts),
         }
+        if self.room_breakdown:
+            d["room_breakdown"] = dict(self.room_breakdown)
+        if self.worst_room_id is not None:
+            d["worst_room_id"] = self.worst_room_id
+        return d
 
 
 @dataclass
@@ -398,7 +405,7 @@ class BayesianSleepCalibrator:
                                 for ck in (k_glob, k_mode, k_space):
                                     residuals_by_ctx.setdefault(ck, []).append(raw_err)
                             ctx_eval.setdefault(k_space, []).append(
-                                (str(ep.episode_id), nll_p, float(np.linalg.norm(pred_err)))
+                                (str(ep.episode_id), nll_p, float(np.linalg.norm(pred_err)), best_lm.room_id)
                             )
 
                         # Missing landmarks inside observed volume -> changed group
@@ -539,6 +546,23 @@ class BayesianSleepCalibrator:
             mean_e = float(np.mean([it[2] for it in items]))
             if mean_s >= self.cfg.unexplained_surprise_thresh or mean_e >= self.cfg.unexplained_mean_err_m:
                 eids = sorted({it[0] for it in items})
+                by_room: Dict[str, List[Tuple[float, float]]] = {}
+                for it in items:
+                    rid = it[3] if len(it) > 3 else None
+                    if rid:
+                        by_room.setdefault(str(rid), []).append((float(it[1]), float(it[2])))
+                room_breakdown: Dict[str, Dict[str, float]] = {}
+                for rid, vals in sorted(by_room.items()):
+                    room_breakdown[rid] = {
+                        "mean_surprise": round(float(np.mean([v[0] for v in vals])), 4),
+                        "mean_error_m": round(float(np.mean([v[1] for v in vals])), 4),
+                        "n_obs": int(len(vals)),
+                    }
+                worst_room_id = (
+                    max(room_breakdown.keys(), key=lambda r: room_breakdown[r]["mean_error_m"])
+                    if room_breakdown
+                    else None
+                )
                 tickets.append(
                     UnexplainedResidualTicket(
                         context_key=ck,
@@ -546,6 +570,8 @@ class BayesianSleepCalibrator:
                         mean_error_m=mean_e,
                         n_obs=len(items),
                         sample_episode_ids=eids[:5],
+                        room_breakdown=room_breakdown,
+                        worst_room_id=worst_room_id,
                     )
                 )
 

@@ -964,18 +964,9 @@ class RightHemisphere:
                     ep_list, self.world_history.conn
                 ).to_dict()
             if ep_list:
-                last_ep = ep_list[-1]
-                if last_ep.wall_xz is not None and last_ep.floor_xz is not None and len(last_ep.floor_xz) > 0:
-                    room_topology_res = self.segment_rooms(
-                        wall_xz=last_ep.wall_xz,
-                        floor_xz=last_ep.floor_xz,
-                        voxel_size_m=float(last_ep.voxel_size_m or 0.2),
-                        camera_trajectory=last_ep.camera_trajectory,
-                        objects=[
-                            {"id": getattr(o, "external_ref", i), "xyz": o.xyz.tolist()}
-                            for i, o in enumerate(last_ep.objects)
-                        ],
-                    )
+                sid = int(ep_list[-1].space_id)
+                room_topology_res = self.get_rooms(space_id=sid)
+                self.last_room_topology = room_topology_res
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
                 "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed,
@@ -992,6 +983,21 @@ class RightHemisphere:
         mode = str(geometry_mode if geometry_mode is not None else self.geometry_mode.value)
         cals = load_calibrations(self.world_history.conn)
         return self.bayesian_sleep.lookup_calibration(cals, mode, sid)
+
+    def get_rooms(self, space_id: Optional[int] = None) -> dict:
+        """Return persistent topological rooms, portals, and shared walls from DeepSleep SQLite."""
+        sid = int(self.current_space_id if space_id is None else space_id)
+        rooms = self.deep_sleep.get_rooms(sid)
+        edges = self.deep_sleep.get_room_edges(sid)
+        portals = [e for e in edges if e["edge_kind"] == "portal"]
+        shared_walls = [e for e in edges if e["edge_kind"] == "shared_wall"]
+        return {
+            "space_id": sid,
+            "n_rooms": len(rooms),
+            "rooms": [r.to_dict() for r in rooms],
+            "portals": portals,
+            "shared_walls": shared_walls,
+        }
 
     def segment_rooms(
         self,

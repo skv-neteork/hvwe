@@ -387,20 +387,22 @@ def test_unified_eyes_unlatches_static_on_sustained_kettle_move():
 
 
 def test_deep_sleep_handles_5col_scene_graph_camera_trajectory():
-    """v19 finding: camera_trajectory with 5 cols [frame, t, x, y, z] transforms xyz without reshape error."""
+    """v19 finding: camera_trajectory with 5 cols [t, x, y, z, yaw] transforms xyz+yaw without reshape error."""
     from hvwe.deep_sleep import DeepSleepConsolidator
 
     conn = sqlite3.connect(":memory:")
     ds = DeepSleepConsolidator(conn, config=DeepSleepConfig(enable_alignment=True))
-    traj5 = np.array([[0.0, 0.0, 1.0, 0.2, 2.0], [1.0, 0.2, 1.5, 0.2, 2.5]], dtype=np.float64)
+    # UnifiedEyes canonical format: [t, x, y, z, yaw_rad]
+    traj5 = np.array([[0.0, 1.0, 0.2, 2.0, 0.0], [0.2, 1.5, 0.2, 2.5, 0.1]], dtype=np.float64)
     ep = EpisodeData(
         episode_id="e5", space_id=1, timestamp=1.0,
         objects=[EpisodeObject(label="chair", xyz=np.array([1.0, -0.5, 2.0]))],
         camera_trajectory=traj5,
     )
-    R = np.array([[0.0, -1.0], [1.0, 0.0]], dtype=np.float64)  # 90 deg
+    R = np.array([[0.0, 1.0], [-1.0, 0.0]], dtype=np.float64)  # _rot2_yaw(+90 deg): [z, -x]
     aligned = ds._apply_se2_dy_episode(ep, R, np.array([0.5, -0.5]), 0.1)
     assert aligned.camera_trajectory.shape == (2, 5)
-    assert np.allclose(aligned.camera_trajectory[:, :2], traj5[:, :2])
-    assert np.allclose(aligned.camera_trajectory[0, 2:5], [-1.5, 0.3, 0.5])
+    assert np.allclose(aligned.camera_trajectory[:, 0], traj5[:, 0])
+    assert np.allclose(aligned.camera_trajectory[0, 1:4], [2.5, 0.3, -1.5])
+    assert abs(aligned.camera_trajectory[0, 4] - (np.pi / 2.0)) < 1e-6
     assert ds._is_position_observed(np.array([1.0, 0.2, 2.0]), ep) is True

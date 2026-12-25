@@ -28,6 +28,9 @@ class RoomTopologyConfig:
     min_shared_wall_cells: int = 4
     traj_reach_dilation_cells: int = 2
     traj_max_dist_m: float = 4.5
+    max_portal_half_width_m: float = 0.70
+    saddle_pinch_ratio: float = 0.72
+    max_object_snap_dist_m: float = 1.20
 
 
 @dataclass
@@ -41,6 +44,7 @@ class GeometricRoom:
     bounds_xz: Tuple[float, float, float, float]  # (min_x, min_z, max_x, max_z)
     max_half_width_m: float
     object_ids: List[Any] = field(default_factory=list)
+    cells_q: List[Tuple[int, int]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -215,6 +219,62 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def normalize_trajectory_txyz_yaw(
+    camera_trajectory: Optional[Sequence[Sequence[float]]],
+) -> np.ndarray:
+    """Canonicalize camera trajectory to shape (N, 5): [t, x, y, z, yaw_rad].
+
+    Supports:
+    - (N, >=5): UnifiedEyes format [t, x, y, z, yaw_rad, ...]
+    - (N, 4): [t, x, y, z]
+    - (N, 3): [x, y, z]
+    - (N, 2): [x, z]
+    """
+    if camera_trajectory is None:
+        return np.zeros((0, 5), dtype=np.float64)
+    raw = np.asarray(camera_trajectory, dtype=np.float64)
+    if raw.size == 0:
+        return np.zeros((0, 5), dtype=np.float64)
+    if raw.ndim == 1:
+        if raw.size in (2, 3, 4, 5):
+            raw = raw.reshape(1, -1)
+        else:
+            return np.zeros((0, 5), dtype=np.float64)
+    n, cols = raw.shape
+    out = np.zeros((n, 5), dtype=np.float64)
+    if cols >= 5:
+        out[:, :] = raw[:, :5]
+    elif cols == 4:
+        out[:, :4] = raw[:, :4]
+    elif cols == 3:
+        out[:, 0] = np.arange(n, dtype=np.float64)
+        out[:, 1:4] = raw[:, :3]
+    elif cols == 2:
+        out[:, 0] = np.arange(n, dtype=np.float64)
+        out[:, 1] = raw[:, 0]
+        out[:, 3] = raw[:, 1]
+    else:
+        return np.zeros((0, 5), dtype=np.float64)
+    finite = np.all(np.isfinite(out[:, [1, 3]]), axis=1)
+    return out[finite]
+
+
+def _segment_crosses_wall(
+    r0: int, c0: int, r1: int, c1: int, wall_mask: np.ndarray
+) -> bool:
+    """Check whether discrete grid line (r0,c0)->(r1,c1) crosses any wall cell."""
+    steps = max(abs(r1 - r0), abs(c1 - c0))
+    if steps <= 1:
+        return False
+    h, w = wall_mask.shape
+    for s in range(1, steps):
+        rr = int(round(r0 + (r1 - r0) * (s / steps)))
+        cc = int(round(c0 + (c1 - c0) * (s / steps)))
+        if 0 <= rr < h and 0 <= cc < w and wall_mask[rr, cc]:
+            return True
+    return False
+
+
 # ------------------------------------------------------------------ main entry point
 
 
@@ -261,27 +321,27 @@ def segment_rooms_from_structure(
     free_mask &= ~wall_mask
 
     # Filter free_mask to regions reachable near the camera trajectory (drops distant outdoor/window rays)
-    traj_arr = np.zeros((0, 3), dtype=np.float64)  # (t, x, z)
-    if camera_trajectory is not None and len(camera_trajectory):
-        raw_tr = np.asarray(camera_trajectory, dtype=np.float64)
-        if raw_tr.ndim == 2 and raw_tr.shape[1] >= 4:
-            traj_arr = raw_tr[:, [0, 1, 3]]
-        elif raw_tr.ndim == 2 and raw_tr.shape[1] == 2:
-            traj_arr = np.column_stack([np.arange(len(raw_tr), dtype=np.float64), raw_tr])
-        if len(traj_arr):
-            tr_r, tr_c = _to_rc(traj_arr[:, 1:3])
-            traj_seed = np.zeros((nz, nx), dtype=bool)
-            traj_seed[tr_r, tr_c] = True
-            # Ensure camera path itself is traversable and clip far-away window/hallway tails
-            traj_near = _dilate_mask(traj_seed, max(1, int(round(cfg.traj_max_dist_m / vs))))
-            free_mask &= traj_near
-            free_mask |= (traj_seed & ~wall_mask)
-            cc_all, _ = _connected_components_4(free_mask)
-            seed_dil = _dilate_mask(traj_seed, cfg.traj_reach_dilation_cells)
-            reachable_ids = set(np.unique(cc_all[seed_dil & (cc_all > 0)]).tolist())
-            if reachable_ids:
-                keep = np.isin(cc_all, list(reachable_ids))
-                free_mask &= keep
+    traj_norm = normalize_trajectory_txyz_yaw(camera_trajectory)
+    traj_arr = traj_norm[:, [0, 1, 3]] if len(traj_norm) else np.zeros((0, 3), dtype=np.float64)  # (t, x, z)
+    if len(traj_arr):
+        tr_r, tr_c = _to_rc(traj_arr[:, 1:3])
+        traj_seed = np.zeros((nz, nx), dtype=bool)
+        traj_seed[tr_r, tr_c] = True
+        # Camera trajectory cannot pass through a solid wall; clear stray wall hits under camera feet
+        wall_mask[traj_seed] = False
+        free_mask = np.zeros((nz, nx), dtype=bool)
+        free_mask[fr, fc] = True
+        free_mask &= ~wall_mask
+        # Ensure camera path itself is traversable and clip far-away window/hallway tails
+        traj_near = _dilate_mask(traj_seed, max(1, int(round(cfg.traj_max_dist_m / vs))))
+        free_mask &= traj_near
+        free_mask |= traj_seed
+        cc_all, _ = _connected_components_4(free_mask)
+        seed_dil = _dilate_mask(traj_seed, cfg.traj_reach_dilation_cells)
+        reachable_ids = set(np.unique(cc_all[seed_dil & (cc_all > 0)]).tolist())
+        if reachable_ids:
+            keep = np.isin(cc_all, list(reachable_ids))
+            free_mask &= keep
 
     if not np.any(free_mask):
         return RoomTopologyResult()
@@ -290,10 +350,9 @@ def segment_rooms_from_structure(
     min_core_cells = max(2, int(round(cfg.min_core_area_m2 / cell_area)))
     min_room_cells = max(4, int(round(cfg.min_room_area_m2 / cell_area)))
 
-    # Select cleanest bottleneck threshold yielding valid room cores
+    # Select coarsest threshold yielding >=2 genuinely pinched rooms (Saddle-Pinch anti-fragmentation)
     best_labels: Optional[np.ndarray] = None
-    best_count = 0
-    best_thresh = cfg.core_thresholds_m[-1]
+    best_thresh = 0.0
 
     for thresh in cfg.core_thresholds_m:
         core_mask = free_mask & (dist_m >= float(thresh))
@@ -309,14 +368,50 @@ def segment_rooms_from_structure(
         if kept_id == 0:
             continue
         ws = _watershed_bfs(free_mask, seeds)
-        # Count substantial rooms
-        valid_rooms = sum(1 for rid in range(1, kept_id + 1) if int(np.sum(ws == rid)) >= min_room_cells)
-        if valid_rooms > best_count:
-            best_count = valid_rooms
+        # Saddle-pinch merge: merge adjacent basins whose shared boundary is not genuinely pinched
+        changed = True
+        while changed:
+            changed = False
+            ids_now = sorted(int(x) for x in np.unique(ws) if x > 0)
+            if len(ids_now) <= 1:
+                break
+            max_hw_map = {rid: float(np.max(dist_m[ws == rid])) for rid in ids_now}
+            area_map = {rid: int(np.sum(ws == rid)) for rid in ids_now}
+            saddles: Dict[Tuple[int, int], float] = {}
+            for r in range(nz):
+                for c in range(nx):
+                    la = int(ws[r, c])
+                    if la == 0:
+                        continue
+                    for dr, dc in ((0, 1), (1, 0)):
+                        nr, nc = r + dr, c + dc
+                        if 0 <= nr < nz and 0 <= nc < nx:
+                            lb = int(ws[nr, nc])
+                            if lb > 0 and lb != la:
+                                pair = (min(la, lb), max(la, lb))
+                                d_edge = 0.5 * (float(dist_m[r, c]) + float(dist_m[nr, nc]))
+                                if d_edge > saddles.get(pair, 0.0):
+                                    saddles[pair] = d_edge
+            for (a, b), d_sad in sorted(saddles.items(), key=lambda kv: -kv[1]):
+                pinch_lim = min(
+                    float(cfg.max_portal_half_width_m),
+                    float(cfg.saddle_pinch_ratio) * min(max_hw_map[a], max_hw_map[b]),
+                )
+                if d_sad > pinch_lim or min(area_map[a], area_map[b]) < min_room_cells:
+                    # Merge smaller basin into larger basin
+                    keep_id, drop_id = (a, b) if area_map[a] >= area_map[b] else (b, a)
+                    ws[ws == drop_id] = keep_id
+                    changed = True
+                    break
+        valid_rooms = sum(
+            1 for rid in np.unique(ws) if rid > 0 and int(np.sum(ws == rid)) >= min_room_cells
+        )
+        if valid_rooms >= 2:
             best_labels = ws
             best_thresh = float(thresh)
+            break
 
-    if best_labels is None or best_count == 0:
+    if best_labels is None:
         # Single-room fallback
         best_labels = np.where(free_mask, 1, 0).astype(np.int32)
         best_thresh = 0.0
@@ -352,6 +447,11 @@ def segment_rooms_from_structure(
         b_max_x, b_max_z = _rc_to_xz(float(rr.max()), float(cc.max()))
         max_hw = float(np.max(dist_m[rr, cc])) if len(rr) else 0.0
         kind = "corridor" if max_hw < cfg.corridor_max_half_width_m else "room"
+        xs_world = min_x + cc.astype(np.float64) * vs
+        zs_world = min_z + rr.astype(np.float64) * vs
+        cells_q = sorted(
+            {(int(round(x / vs)), int(round(z / vs))) for x, z in zip(xs_world.tolist(), zs_world.tolist())}
+        )
         rooms.append(
             GeometricRoom(
                 room_id=rid,
@@ -360,6 +460,7 @@ def segment_rooms_from_structure(
                 center_xz=(cx, cz),
                 bounds_xz=(b_min_x, b_min_z, b_max_x, b_max_z),
                 max_half_width_m=max_hw,
+                cells_q=cells_q,
             )
         )
 
@@ -421,20 +522,34 @@ def segment_rooms_from_structure(
             )
         )
 
-    # Assign objects to nearest room cell
+    # Assign objects to nearest room cell (preferring line-of-sight without crossing a wall)
     room_by_id = {rm.room_id: rm for rm in rooms}
     if objects:
         free_r, free_c = np.nonzero(labels > 0)
         free_xz = np.column_stack([min_x + free_c * vs, min_z + free_r * vs])
         free_labs = labels[free_r, free_c]
+        max_snap_sq = float(cfg.max_object_snap_dist_m) ** 2
         for obj in objects:
             xyz = obj.get("xyz") if isinstance(obj, dict) else getattr(obj, "xyz", None)
             oid = obj.get("id", obj.get("obj_id")) if isinstance(obj, dict) else getattr(obj, "id", None)
             if xyz is None or len(xyz) < 3 or len(free_xz) == 0:
                 continue
             q = np.array([float(xyz[0]), float(xyz[2])], dtype=np.float64)
-            idx = int(np.argmin(np.sum((free_xz - q) ** 2, axis=1)))
-            rid = int(free_labs[idx])
+            d2 = np.sum((free_xz - q) ** 2, axis=1)
+            qr, qc = _to_rc(q.reshape(1, 2))
+            q_r, q_c = int(qr[0]), int(qc[0])
+            # Check top-K nearest free cells for unobstructed line-of-sight first
+            k_top = min(16, len(d2))
+            top_idx = np.argpartition(d2, k_top - 1)[:k_top]
+            top_idx = top_idx[np.argsort(d2[top_idx])]
+            chosen_idx = int(top_idx[0])
+            for cand in top_idx.tolist():
+                if d2[cand] > max_snap_sq and cand != chosen_idx:
+                    break
+                if not _segment_crosses_wall(q_r, q_c, int(free_r[cand]), int(free_c[cand]), wall_mask):
+                    chosen_idx = cand
+                    break
+            rid = int(free_labs[chosen_idx])
             if rid in room_by_id:
                 room_by_id[rid].object_ids.append(oid)
 
