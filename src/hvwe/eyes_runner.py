@@ -1340,12 +1340,10 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
          scale=scale_src, scale_objects=dict(scale_used), depth_model=DEPTH_ID,
          stature_median_2s=med(stats_), pose_rejected=pose_rejected,
          world=world_arm, eyes=eyes_arm, doors=len(stab.exit_zones), look_for_hits=look_hits,
-         requests_issued=dict(queue.issued), ball_detections=ball_dets, ball_points=len(traj[ball]) if ball is not None else 0, passes=passes,
+         requests_issued=dict(queue.issued),
          timing_s={k_: round(v, 1) for k_, v in timing.items()},
          depth_keyframes=int(depth_keyframes),
          depth_skipped=int(depth_skipped),
-         is_nature=False,
-         run_ball=RUN_BALL,
          vocab=VOCAB,
          unified_eyes=unified.summary(),
          structure=unified.structure.summary(),
@@ -1354,7 +1352,7 @@ M = dict(video=VIDEO, outdoor=OUTDOOR, camera='fixed (rotation+zoom)' if FIXED e
                                     'exits', 'escalations', 'constrained_updates', 'pushed_apart', 'unconfirmed_dropped', 'core_ms_mean',
                                     'core_ms_max', 'tier_object_frames', 'ghost_dropped', 'blinks') if k_ in S})
 print('\nМетрики:', json.dumps(M, ensure_ascii=False, indent=1, default=str))
-json.dump(dict(metrics=M, players=rows, ball=[x[:3] for x in traj[ball]] if ball is not None else [],
+json.dump(dict(metrics=M,
                confirmed_objects=UNIFIED_SG['confirmed_objects'],
                structural_objects=UNIFIED_SG['structural_objects'],
                jumps=stab.jump_log[:100], escalations=stab.escalations[:50], reentry_errors=stab.reentry_errors[:100]),
