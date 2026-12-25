@@ -985,18 +985,74 @@ class RightHemisphere:
         return self.bayesian_sleep.lookup_calibration(cals, mode, sid)
 
     def get_rooms(self, space_id: Optional[int] = None) -> dict:
-        """Return persistent topological rooms, portals, and shared walls from DeepSleep SQLite."""
+        """Return persistent topological rooms, portals, shared walls, and stairways from SQLite."""
         sid = int(self.current_space_id if space_id is None else space_id)
         rooms = self.deep_sleep.get_rooms(sid)
         edges = self.deep_sleep.get_room_edges(sid)
         portals = [e for e in edges if e["edge_kind"] == "portal"]
         shared_walls = [e for e in edges if e["edge_kind"] == "shared_wall"]
+        stairways = [e for e in edges if e["edge_kind"] == "stairway"]
         return {
             "space_id": sid,
             "n_rooms": len(rooms),
             "rooms": [r.to_dict() for r in rooms],
             "portals": portals,
             "shared_walls": shared_walls,
+            "stairways": stairways,
+        }
+
+    def rename_room(self, room_id: str, name: str) -> bool:
+        """Assign a persistent human/semantic name to a room (preserved across future sleeps)."""
+        return self.deep_sleep.rename_room(room_id, name)
+
+    def query_room(self, name_or_id: str, space_id: Optional[int] = None) -> dict:
+        """Return a compact LLM-ready summary of one room (landmarks + adjacent portals/walls/stairs)."""
+        sid = None if space_id is None else int(space_id)
+        rm = self.deep_sleep.resolve_room(name_or_id, space_id=sid)
+        if rm is None:
+            return {"found": False, "query": str(name_or_id)}
+        lms = self.deep_sleep.get_landmarks(space_id=rm.space_id, room_id=rm.room_id)
+        edges = [
+            e for e in self.deep_sleep.get_room_edges(rm.space_id)
+            if e["room_a"] == rm.room_id or e["room_b"] == rm.room_id
+        ]
+        return {
+            "found": True,
+            "room": rm.to_dict(),
+            "landmarks": [
+                {
+                    "landmark_id": lm.landmark_id,
+                    "label": lm.label,
+                    "xyz": [round(float(x), 3) for x in lm.xyz],
+                    "permanence": lm.permanence,
+                    "status": lm.status,
+                }
+                for lm in lms
+            ],
+            "edges": edges,
+        }
+
+    def what_changed_in_room(
+        self,
+        name_or_id: str,
+        space_id: Optional[int] = None,
+        limit_episodes: int = 5,
+    ) -> dict:
+        """Return a compact JSON delta of recent MOVED/NEW/MISSING anomalies in one room."""
+        sid = None if space_id is None else int(space_id)
+        rm = self.deep_sleep.resolve_room(name_or_id, space_id=sid)
+        if rm is None:
+            return {"found": False, "query": str(name_or_id), "changes": []}
+        changes = self.deep_sleep.get_room_changes(
+            room_id=rm.room_id, space_id=rm.space_id, limit_episodes=limit_episodes
+        )
+        return {
+            "found": True,
+            "room_id": rm.room_id,
+            "name": rm.name,
+            "floor_level": int(rm.floor_level),
+            "n_changes": len(changes),
+            "changes": changes,
         }
 
     def segment_rooms(

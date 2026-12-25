@@ -602,3 +602,207 @@ def segment_rooms_from_structure(
         trajectory_transitions=transitions,
         selected_core_thresh_m=best_thresh,
     )
+
+
+# ------------------------------------------------------------------ semantic naming & multi-floor
+
+
+_ROOM_SEMANTIC_WEIGHTS: Dict[str, Dict[str, float]] = {
+    "kitchen": {
+        "refrigerator": 3.0, "fridge": 3.0, "oven": 3.0, "stove": 3.0,
+        "microwave": 2.5, "dishwasher": 2.5, "kettle": 2.0, "toaster": 2.0,
+        "sink": 1.5, "dining table": 1.2, "cup": 0.7, "mug": 0.7, "bottle": 0.5,
+    },
+    "living_room": {
+        "sofa": 3.0, "couch": 3.0, "tv": 2.0, "television": 2.0,
+        "coffee table": 2.0, "armchair": 1.5, "potted plant": 0.6, "lamp": 0.5,
+    },
+    "bedroom": {
+        "bed": 3.5, "nightstand": 2.0, "pillow": 1.5, "wardrobe": 1.2, "dresser": 1.2,
+    },
+    "office": {
+        "monitor": 2.5, "computer": 2.5, "laptop": 2.0, "keyboard": 2.0,
+        "desk": 2.0, "printer": 2.0, "office chair": 1.5,
+    },
+    "bathroom": {
+        "toilet": 3.5, "bathtub": 3.5, "shower": 3.5, "sink": 1.5, "towel": 1.2, "mirror": 0.8,
+    },
+}
+
+
+def infer_room_name(
+    labels: Sequence[str],
+    kind: str = "room",
+    min_score: float = 2.0,
+) -> Optional[str]:
+    """Infer a semantic room label (e.g. 'kitchen', 'living_room') from confirmed object labels.
+
+    Returns None when evidence is too weak or ambiguous (never hallucinates on generic furniture).
+    """
+    counts: Dict[str, int] = collections.Counter(
+        str(lbl or "").strip().lower() for lbl in (labels or []) if str(lbl or "").strip()
+    )
+    scores: Dict[str, float] = {}
+    for room_type, weights in _ROOM_SEMANTIC_WEIGHTS.items():
+        s = 0.0
+        for lbl, cnt in counts.items():
+            w = weights.get(lbl, 0.0)
+            if w > 0.0:
+                # Diminishing returns for duplicate instances of the same label
+                s += w * (1.0 + 0.35 * min(cnt - 1, 3))
+        if s > 0.0:
+            scores[room_type] = s
+
+    if scores:
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+        best_name, best_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        if best_score >= float(min_score) and (
+            second_score == 0.0 or best_score >= second_score + 0.5 or best_score >= 1.25 * second_score
+        ):
+            if kind == "corridor" and best_score < float(min_score) + 0.5:
+                return "corridor"
+            return best_name
+
+    if kind == "corridor":
+        return "corridor"
+    return None
+
+
+def detect_floor_levels(
+    camera_trajectory: Optional[Sequence[Sequence[float]]],
+    floor_y_world: Optional[float] = None,
+    min_level_gap_m: float = 1.8,
+    min_level_frames: int = 3,
+) -> Dict[str, Any]:
+    """Cluster camera trajectory elevations (Y) into discrete floor levels and stairway transitions.
+
+    For single-floor trajectories (vertical span < ``min_level_gap_m``), returns a single
+    level ``0`` with zero overhead.
+    """
+    norm = normalize_trajectory_txyz_yaw(camera_trajectory)
+    if len(norm) == 0:
+        y0 = 0.0 if floor_y_world is None else float(floor_y_world)
+        return {
+            "n_levels": 1,
+            "levels": [{"level": 0, "y_mean": round(y0, 3), "y_min": round(y0, 3), "y_max": round(y0, 3), "frame_indices": []}],
+            "stairways": [],
+        }
+
+    ys = norm[:, 2]
+    y_span = float(np.max(ys) - np.min(ys))
+    gap = max(0.8, float(min_level_gap_m))
+    if y_span < gap:
+        return {
+            "n_levels": 1,
+            "levels": [
+                {
+                    "level": 0,
+                    "y_mean": round(float(np.median(ys)), 3),
+                    "y_min": round(float(np.min(ys)), 3),
+                    "y_max": round(float(np.max(ys)), 3),
+                    "frame_indices": list(range(len(norm))),
+                }
+            ],
+            "stairways": [],
+        }
+
+    # 1D histogram peak clustering on Y with 0.35m bins to find flat floor plateaus (ignoring brief stairs)
+    bin_w = 0.35
+    y_lo = float(np.min(ys))
+    n_bins = max(2, int(math.ceil((float(np.max(ys)) - y_lo) / bin_w)) + 1)
+    hist, edges = np.histogram(ys, bins=n_bins, range=(y_lo, y_lo + n_bins * bin_w))
+    # Greedy peak picking separated by >= gap
+    peak_centers: List[float] = []
+    for b_idx in np.argsort(-hist).tolist():
+        if int(hist[b_idx]) < int(min_level_frames):
+            continue
+        yc = float(0.5 * (edges[b_idx] + edges[b_idx + 1]))
+        if all(abs(yc - pc) >= gap * 0.85 for pc in peak_centers):
+            peak_centers.append(yc)
+    if len(peak_centers) < 2:
+        return {
+            "n_levels": 1,
+            "levels": [
+                {
+                    "level": 0,
+                    "y_mean": round(float(np.median(ys)), 3),
+                    "y_min": round(float(np.min(ys)), 3),
+                    "y_max": round(float(np.max(ys)), 3),
+                    "frame_indices": list(range(len(norm))),
+                }
+            ],
+            "stairways": [],
+        }
+
+    peak_centers.sort()
+    # Refine each plateau center using frames within +/- 0.40 * gap
+    half_band = 0.40 * gap
+    levels: List[Dict[str, Any]] = []
+    frame_level = np.full(len(norm), -1, dtype=np.int32)
+    for lvl_idx, pc in enumerate(peak_centers):
+        in_band = np.where(np.abs(ys - pc) <= half_band)[0]
+        if len(in_band) < int(min_level_frames):
+            continue
+        real_lvl = len(levels)
+        frame_level[in_band] = real_lvl
+        y_vals = ys[in_band]
+        levels.append(
+            {
+                "level": real_lvl,
+                "y_mean": round(float(np.median(y_vals)), 3),
+                "y_min": round(float(np.min(y_vals)), 3),
+                "y_max": round(float(np.max(y_vals)), 3),
+                "frame_indices": in_band.tolist(),
+            }
+        )
+
+    if len(levels) < 2:
+        return {
+            "n_levels": 1,
+            "levels": [
+                {
+                    "level": 0,
+                    "y_mean": round(float(np.median(ys)), 3),
+                    "y_min": round(float(np.min(ys)), 3),
+                    "y_max": round(float(np.max(ys)), 3),
+                    "frame_indices": list(range(len(norm))),
+                }
+            ],
+            "stairways": [],
+        }
+
+    # Detect vertical stairway transitions between distinct floor levels
+    stairways: List[Dict[str, Any]] = []
+    last_lvl: Optional[int] = None
+    last_idx: Optional[int] = None
+    seen_pairs: set = set()
+    for i in range(len(norm)):
+        cur = int(frame_level[i])
+        if cur < 0:
+            continue
+        if last_lvl is not None and cur != last_lvl and last_idx is not None:
+            pair = (min(last_lvl, cur), max(last_lvl, cur))
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                p_start = norm[last_idx, [1, 3]]
+                p_end = norm[i, [1, 3]]
+                p_mid = 0.5 * (p_start + p_end)
+                stairways.append(
+                    {
+                        "from_level": int(last_lvl),
+                        "to_level": int(cur),
+                        "start_xz": [round(float(p_start[0]), 3), round(float(p_start[1]), 3)],
+                        "end_xz": [round(float(p_end[0]), 3), round(float(p_end[1]), 3)],
+                        "center_xz": [round(float(p_mid[0]), 3), round(float(p_mid[1]), 3)],
+                        "delta_y_m": round(abs(float(levels[cur]["y_mean"]) - float(levels[last_lvl]["y_mean"])), 3),
+                    }
+                )
+        last_lvl = cur
+        last_idx = i
+
+    return {
+        "n_levels": len(levels),
+        "levels": levels,
+        "stairways": stairways,
+    }

@@ -96,6 +96,7 @@ class EpisodeData:
     voxel_size_m: float = 0.2
     floor_y_world: Optional[float] = None
     geometry_mode: str = "pose_6dof"
+    floor_level: Optional[int] = None
 
 
 @dataclass
@@ -169,6 +170,7 @@ class PersistentRoom:
     last_seen_ts: float = 0.0
     name: Optional[str] = None
     status: str = "active"
+    floor_level: int = 0
     landmark_ids: List[str] = field(default_factory=list)
     cells_q: List[Tuple[int, int]] = field(default_factory=list)
 
@@ -178,6 +180,7 @@ class PersistentRoom:
             "space_id": int(self.space_id),
             "kind": self.kind,
             "name": self.name,
+            "floor_level": int(self.floor_level),
             "area_m2": round(float(self.area_m2), 2),
             "center_xz": [round(float(self.center_xz[0]), 3), round(float(self.center_xz[1]), 3)],
             "bounds_xz": [round(float(v), 3) for v in self.bounds_xz],
@@ -544,10 +547,16 @@ class DeepSleepConsolidator:
                 visits_seen      INTEGER NOT NULL DEFAULT 1,
                 first_seen_ts    REAL NOT NULL,
                 last_seen_ts     REAL NOT NULL,
-                status           TEXT NOT NULL DEFAULT 'active'
+                status           TEXT NOT NULL DEFAULT 'active',
+                floor_level      INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        rm_cols = {
+            r[1] for r in self.conn.execute("PRAGMA table_info(deep_sleep_rooms)").fetchall()
+        }
+        if "floor_level" not in rm_cols:
+            self.conn.execute("ALTER TABLE deep_sleep_rooms ADD COLUMN floor_level INTEGER NOT NULL DEFAULT 0")
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_ds_rooms_space "
             "ON deep_sleep_rooms(space_id, status)"
@@ -846,14 +855,26 @@ class DeepSleepConsolidator:
 
     # ------------------------------------------------------------------ persistent room topology
 
-    def get_rooms(self, space_id: int, include_merged: bool = False) -> List[PersistentRoom]:
+    def get_rooms(
+        self,
+        space_id: int,
+        include_merged: bool = False,
+        floor_level: Optional[int] = None,
+    ) -> List[PersistentRoom]:
         """Return persistent topological rooms for a space_id with attached landmark_ids."""
-        where = "space_id = ?" if include_merged else "space_id = ? AND status = 'active'"
+        clauses = ["space_id = ?"]
+        params: List[Any] = [int(space_id)]
+        if not include_merged:
+            clauses.append("status = 'active'")
+        if floor_level is not None:
+            clauses.append("floor_level = ?")
+            params.append(int(floor_level))
+        where = " AND ".join(clauses)
         rows = self.conn.execute(
             "SELECT room_id, space_id, kind, name, area_m2, center_xz_json, bounds_xz_json, "
-            "max_half_width_m, cells_q_json, visits_seen, first_seen_ts, last_seen_ts, status "
-            f"FROM deep_sleep_rooms WHERE {where} ORDER BY room_id ASC",
-            (int(space_id),),
+            "max_half_width_m, cells_q_json, visits_seen, first_seen_ts, last_seen_ts, status, floor_level "
+            f"FROM deep_sleep_rooms WHERE {where} ORDER BY floor_level ASC, room_id ASC",
+            tuple(params),
         ).fetchall()
         lm_rows = self.conn.execute(
             "SELECT landmark_id, room_id FROM deep_sleep_landmarks WHERE space_id = ? AND room_id IS NOT NULL",
@@ -868,6 +889,7 @@ class DeepSleepConsolidator:
             cx, cz = json.loads(r[5])
             b = json.loads(r[6])
             cells = [(int(a), int(b_)) for a, b_ in json.loads(r[8])]
+            fl = int(r[13]) if len(r) > 13 and r[13] is not None else 0
             out.append(
                 PersistentRoom(
                     room_id=rid,
@@ -882,11 +904,82 @@ class DeepSleepConsolidator:
                     first_seen_ts=float(r[10]),
                     last_seen_ts=float(r[11]),
                     status=str(r[12]),
+                    floor_level=fl,
                     landmark_ids=lms_by_room.get(rid, []),
                     cells_q=cells,
                 )
             )
         return out
+
+    def rename_room(self, room_id: str, name: str) -> bool:
+        """Assign or update a persistent human/semantic room name (preserved across future sleeps)."""
+        clean = str(name or "").strip()
+        if not clean:
+            return False
+        cur = self.conn.execute(
+            "UPDATE deep_sleep_rooms SET name = ? WHERE room_id = ?",
+            (clean, str(room_id)),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def resolve_room(self, name_or_id: str, space_id: Optional[int] = None) -> Optional[PersistentRoom]:
+        """Resolve a room by exact room_id, exact case-insensitive name, or substring match."""
+        q = str(name_or_id or "").strip()
+        if not q:
+            return None
+        ql = q.lower()
+        if space_id is not None:
+            rooms = self.get_rooms(int(space_id))
+        else:
+            sids = [
+                int(r[0])
+                for r in self.conn.execute("SELECT DISTINCT space_id FROM deep_sleep_rooms ORDER BY space_id ASC").fetchall()
+            ]
+            rooms = [rm for s in sids for rm in self.get_rooms(s)]
+        for rm in rooms:
+            if rm.room_id == q:
+                return rm
+        for rm in rooms:
+            if rm.name and rm.name.strip().lower() == ql:
+                return rm
+        for rm in rooms:
+            if rm.name and ql in rm.name.strip().lower():
+                return rm
+        return None
+
+    def get_room_changes(
+        self,
+        room_id: str,
+        space_id: int,
+        limit_episodes: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Return recent MOVED/NEW/MISSING anomalies affecting a specific persistent room."""
+        lm_ids = {lm.landmark_id for lm in self.get_landmarks(space_id=space_id, room_id=room_id)}
+        rows = self.conn.execute(
+            "SELECT episode_id, timestamp, report_json FROM deep_sleep_episodes "
+            "WHERE space_id = ? ORDER BY timestamp DESC LIMIT ?",
+            (int(space_id), max(1, int(limit_episodes))),
+        ).fetchall()
+        changes: List[Dict[str, Any]] = []
+        for eid, ts_val, rjson in rows:
+            try:
+                rep = json.loads(rjson)
+            except Exception:
+                continue
+            for anom in rep.get("preserved_anomalies") or []:
+                lid = str(anom.get("landmark_id") or "")
+                in_room = (
+                    lid in lm_ids
+                    or anom.get("from_room_id") == room_id
+                    or anom.get("to_room_id") == room_id
+                )
+                if in_room:
+                    entry = dict(anom)
+                    entry["episode_id"] = str(eid)
+                    entry["timestamp"] = float(ts_val)
+                    changes.append(entry)
+        return changes
 
     def get_room_edges(self, space_id: int) -> List[Dict[str, Any]]:
         """Return persisted portal and shared-wall edges between persistent rooms."""
@@ -929,8 +1022,8 @@ class DeepSleepConsolidator:
             """
             INSERT INTO deep_sleep_rooms (
                 room_id, space_id, kind, name, area_m2, center_xz_json, bounds_xz_json,
-                max_half_width_m, cells_q_json, visits_seen, first_seen_ts, last_seen_ts, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                max_half_width_m, cells_q_json, visits_seen, first_seen_ts, last_seen_ts, status, floor_level
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(room_id) DO UPDATE SET
                 kind=excluded.kind,
                 name=COALESCE(deep_sleep_rooms.name, excluded.name),
@@ -941,7 +1034,8 @@ class DeepSleepConsolidator:
                 cells_q_json=excluded.cells_q_json,
                 visits_seen=excluded.visits_seen,
                 last_seen_ts=excluded.last_seen_ts,
-                status=excluded.status
+                status=excluded.status,
+                floor_level=excluded.floor_level
             """,
             (
                 rm.room_id,
@@ -957,53 +1051,41 @@ class DeepSleepConsolidator:
                 float(rm.first_seen_ts),
                 float(rm.last_seen_ts),
                 rm.status,
+                int(rm.floor_level),
             ),
         )
 
-    def _reconcile_rooms_for_space(
+    def _reconcile_rooms_for_level(
         self,
         space_id: int,
-        ep: EpisodeData,
-        surviving: List[ConsolidatedLandmark],
-        preserved_anomalies: List[Dict[str, Any]],
+        floor_level: int,
+        wall_xz: np.ndarray,
+        floor_xz: np.ndarray,
+        vs: float,
+        traj_for_seg: Optional[np.ndarray],
+        ep_cells: set,
+        level_landmarks: List[ConsolidatedLandmark],
         ts: float,
-    ) -> Tuple[int, int, int]:
-        """Segment consolidated space_structure and reconcile persistent room_ids across visits."""
-        from hvwe.room_topology import normalize_trajectory_txyz_yaw, segment_rooms_from_structure
+    ) -> Tuple[int, int, Dict[str, str], List[PersistentRoom]]:
+        """Segment and reconcile persistent rooms for one discrete floor_level."""
+        from hvwe.room_topology import infer_room_name, segment_rooms_from_structure
 
-        st = self.get_space_structure(space_id)
-        if st is None or len(st["floor_xz"]) == 0:
-            return len(self.get_rooms(space_id)), 0, 0
-
-        vs = float(st["voxel_size_m"])
-        traj_for_seg = st["traj_xz"] if len(st["traj_xz"]) > 0 else ep.camera_trajectory
-        obj_dicts = [{"id": lm.landmark_id, "xyz": lm.xyz.tolist()} for lm in surviving]
+        obj_dicts = [{"id": lm.landmark_id, "xyz": lm.xyz.tolist()} for lm in level_landmarks]
         topo = segment_rooms_from_structure(
-            wall_xz=st["wall_xz"],
-            floor_xz=st["floor_xz"],
+            wall_xz=wall_xz,
+            floor_xz=floor_xz,
             voxel_size_m=vs,
             camera_trajectory=traj_for_seg,
             objects=obj_dicts,
         )
         if not topo.rooms:
-            return len(self.get_rooms(space_id)), 0, 0
+            return 0, 0, {}, self.get_rooms(space_id, floor_level=floor_level)
 
-        # Current episode's observed cells (to know which rooms were actually visited this episode)
-        ep_w, ep_f, _, _ = _extract_episode_structure(ep)
-        ep_t = normalize_trajectory_txyz_yaw(ep.camera_trajectory)
-        ep_t_xz = ep_t[:, [1, 3]] if len(ep_t) > 0 else np.zeros((0, 2), dtype=np.float64)
-        ep_cells: set = set()
-        for arr in (ep_f, ep_t_xz):
-            if len(arr) > 0:
-                for r in np.rint(arr / vs).astype(np.int64):
-                    ep_cells.add((int(r[0]), int(r[1])))
-
-        existing_rooms = self.get_rooms(space_id)
+        existing_rooms = self.get_rooms(space_id, floor_level=floor_level)
         existing_sets = {rm.room_id: set(rm.cells_q) for rm in existing_rooms}
         cand_sets = {c.room_id: set(c.cells_q) for c in topo.rooms}
         sw_pairs = {(min(w.room_a, w.room_b), max(w.room_a, w.room_b)) for w in topo.shared_walls}
 
-        # Pairwise IoU & Containment between existing persistent rooms and new candidate basins
         pairs: List[Tuple[float, str, int]] = []
         for rm in existing_rooms:
             s_old = existing_sets[rm.room_id]
@@ -1032,8 +1114,6 @@ class DeepSleepConsolidator:
             matched_old.add(old_rid)
             cand_to_pid[cid] = old_rid
 
-        # Anti-split guard: if an unmatched candidate lies >=60% inside an established room (visits_seen >= 2)
-        # without a confirmed shared_wall separating it from the primary matched candidate, absorb it.
         established = {rm.room_id: rm for rm in existing_rooms if rm.visits_seen >= 2}
         pid_to_primary_cand = {pid: cid for cid, pid in cand_to_pid.items()}
         for c in topo.rooms:
@@ -1057,7 +1137,6 @@ class DeepSleepConsolidator:
             if best_host is not None:
                 cand_to_pid[c.room_id] = best_host
 
-        # Mint fresh monotonic room_ids for genuinely new rooms
         rooms_created = 0
         rooms_matched = len(matched_old)
         existing_by_id = {rm.room_id: rm for rm in existing_rooms}
@@ -1094,13 +1173,27 @@ class DeepSleepConsolidator:
                             visits_seen=1,
                             first_seen_ts=ts,
                             last_seen_ts=ts,
+                            floor_level=floor_level,
                             cells_q=c.cells_q,
                         )
                     )
             pid_cells.setdefault(pid, set()).update(cand_sets[c.room_id])
             pid_cands.setdefault(pid, []).append(c)
 
-        # Persist merged/updated PersistentRoom records
+        lm_by_id = {lm.landmark_id: lm for lm in level_landmarks}
+        lm_to_pid: Dict[str, str] = {}
+        labels_by_pid: Dict[str, List[str]] = {}
+        for c in topo.rooms:
+            pid = cand_to_pid.get(c.room_id)
+            if not pid:
+                continue
+            for oid in c.object_ids:
+                if oid is not None:
+                    s_oid = str(oid)
+                    lm_to_pid[s_oid] = pid
+                    if s_oid in lm_by_id:
+                        labels_by_pid.setdefault(pid, []).append(lm_by_id[s_oid].label)
+
         for pid, c_list in pid_cands.items():
             cells = sorted(pid_cells[pid])
             xs = np.array([qx * vs for qx, _ in cells], dtype=np.float64)
@@ -1117,16 +1210,17 @@ class DeepSleepConsolidator:
             kind = "room" if any(c.kind == "room" for c in c_list) else "corridor"
             visited_now = len(pid_cells[pid] & ep_cells) >= 5 if ep_cells else True
             prev = existing_by_id.get(pid)
+            inferred = infer_room_name(labels_by_pid.get(pid, []), kind=kind)
             if prev is not None:
                 visits_seen = prev.visits_seen + (1 if visited_now else 0)
                 first_ts = prev.first_seen_ts
                 last_ts = ts if visited_now else prev.last_seen_ts
-                name = prev.name
+                name = prev.name if prev.name is not None else inferred
             else:
                 visits_seen = 1
                 first_ts = ts
                 last_ts = ts
-                name = None
+                name = inferred
             self._upsert_room(
                 PersistentRoom(
                     room_id=pid,
@@ -1141,12 +1235,25 @@ class DeepSleepConsolidator:
                     first_seen_ts=first_ts,
                     last_seen_ts=last_ts,
                     status="active",
+                    floor_level=floor_level,
                     cells_q=cells,
                 )
             )
 
-        # Persist topological edges (portals + shared_walls) using persistent room_ids
-        self.conn.execute("DELETE FROM deep_sleep_room_edges WHERE space_id = ?", (int(space_id),))
+        # Refresh same-level portal and shared_wall edges (preserving edges on other floor levels and stairways)
+        level_pids = set(pid_cands.keys()) | set(existing_by_id.keys())
+        if level_pids:
+            existing_edges = self.conn.execute(
+                "SELECT room_a, room_b, edge_kind FROM deep_sleep_room_edges "
+                "WHERE space_id = ? AND edge_kind IN ('portal', 'shared_wall')",
+                (int(space_id),),
+            ).fetchall()
+            for ra, rb, ek in existing_edges:
+                if ra in level_pids and rb in level_pids:
+                    self.conn.execute(
+                        "DELETE FROM deep_sleep_room_edges WHERE space_id=? AND room_a=? AND room_b=? AND edge_kind=?",
+                        (int(space_id), ra, rb, ek),
+                    )
         edge_map: Dict[Tuple[str, str, str], Tuple[Tuple[float, float], float, int]] = {}
         for p in topo.portals:
             pa, pb = cand_to_pid.get(p.room_a), cand_to_pid.get(p.room_b)
@@ -1177,15 +1284,121 @@ class DeepSleepConsolidator:
                 ),
             )
 
-        # Assign persistent room_id to each surviving landmark & annotate cross-room MOVED_LANDMARK
+        return rooms_matched, rooms_created, lm_to_pid, self.get_rooms(space_id, floor_level=floor_level)
+
+    def _reconcile_rooms_for_space(
+        self,
+        space_id: int,
+        ep: EpisodeData,
+        surviving: List[ConsolidatedLandmark],
+        preserved_anomalies: List[Dict[str, Any]],
+        ts: float,
+    ) -> Tuple[int, int, int]:
+        """Segment consolidated space_structure (single- or multi-floor) and reconcile persistent room_ids."""
+        from hvwe.room_topology import detect_floor_levels, normalize_trajectory_txyz_yaw
+
+        st = self.get_space_structure(space_id)
+        if st is None or len(st["floor_xz"]) == 0:
+            return len(self.get_rooms(space_id)), 0, 0
+
+        vs = float(st["voxel_size_m"])
+        ep_w, ep_f, _, _ = _extract_episode_structure(ep)
+        ep_t = normalize_trajectory_txyz_yaw(ep.camera_trajectory)
+        ep_t_xz = ep_t[:, [1, 3]] if len(ep_t) > 0 else np.zeros((0, 2), dtype=np.float64)
+        ep_cells: set = set()
+        for arr in (ep_f, ep_t_xz):
+            if len(arr) > 0:
+                for r in np.rint(arr / vs).astype(np.int64):
+                    ep_cells.add((int(r[0]), int(r[1])))
+
+        floor_info = detect_floor_levels(ep.camera_trajectory, floor_y_world=ep.floor_y_world)
+        total_matched = 0
+        total_created = 0
         lm_to_pid: Dict[str, str] = {}
-        for c in topo.rooms:
-            pid = cand_to_pid.get(c.room_id)
-            if not pid:
-                continue
-            for oid in c.object_ids:
-                if oid is not None:
-                    lm_to_pid[str(oid)] = pid
+
+        if floor_info["n_levels"] >= 2 and ep.floor_level is None:
+            # Multi-floor episode: segment & reconcile per floor level, then link stairways
+            levels = floor_info["levels"]
+            level_y_means = [float(lv["y_mean"]) for lv in levels]
+            lms_by_lvl: Dict[int, List[ConsolidatedLandmark]] = {int(lv["level"]): [] for lv in levels}
+            for lm in surviving:
+                best_lvl = min(range(len(levels)), key=lambda i: abs(float(lm.xyz[1]) - level_y_means[i]))
+                lms_by_lvl[int(levels[best_lvl]["level"])].append(lm)
+
+            rooms_by_lvl: Dict[int, List[PersistentRoom]] = {}
+            for lv in levels:
+                lvl_id = int(lv["level"])
+                f_idx = lv["frame_indices"]
+                lvl_traj = ep_t[f_idx] if f_idx else None
+                m_cnt, c_cnt, map_l, lvl_rooms = self._reconcile_rooms_for_level(
+                    space_id=space_id,
+                    floor_level=lvl_id,
+                    wall_xz=st["wall_xz"],
+                    floor_xz=st["floor_xz"],
+                    vs=vs,
+                    traj_for_seg=lvl_traj,
+                    ep_cells=ep_cells,
+                    level_landmarks=lms_by_lvl[lvl_id],
+                    ts=ts,
+                )
+                total_matched += m_cnt
+                total_created += c_cnt
+                lm_to_pid.update(map_l)
+                rooms_by_lvl[lvl_id] = lvl_rooms
+
+            # Connect floor levels via detected stairway edges
+            for sw in floor_info["stairways"]:
+                ra_list = rooms_by_lvl.get(int(sw["from_level"]), [])
+                rb_list = rooms_by_lvl.get(int(sw["to_level"]), [])
+                if not ra_list or not rb_list:
+                    continue
+                sx, sz = sw["start_xz"]
+                ex, ez = sw["end_xz"]
+                r_from = min(ra_list, key=lambda r: math.hypot(r.center_xz[0] - sx, r.center_xz[1] - sz))
+                r_to = min(rb_list, key=lambda r: math.hypot(r.center_xz[0] - ex, r.center_xz[1] - ez))
+                if r_from.room_id != r_to.room_id:
+                    a_id, b_id = (r_from.room_id, r_to.room_id) if r_from.room_id < r_to.room_id else (r_to.room_id, r_from.room_id)
+                    self.conn.execute(
+                        """
+                        INSERT OR REPLACE INTO deep_sleep_room_edges (
+                            space_id, room_a, room_b, edge_kind, center_xz_json, span_m, n_cells, updated_ts
+                        ) VALUES (?, ?, ?, 'stairway', ?, ?, 1, ?)
+                        """,
+                        (
+                            int(space_id),
+                            a_id,
+                            b_id,
+                            json.dumps(sw["center_xz"]),
+                            float(sw["delta_y_m"]),
+                            float(ts),
+                        ),
+                    )
+        else:
+            # Single-floor episode (default floor_level=0, or explicit ep.floor_level)
+            cur_lvl = int(ep.floor_level) if ep.floor_level is not None else 0
+            if cur_lvl == 0 and ep.floor_level is None and ep.floor_y_world is not None and st["floor_y_world"] is not None:
+                dy_lvl = float(ep.floor_y_world) - float(st["floor_y_world"])
+                if abs(dy_lvl) >= 1.8:
+                    cur_lvl = int(round(dy_lvl / 2.6))
+            traj_for_seg = st["traj_xz"] if (cur_lvl == 0 and len(st["traj_xz"]) > 0) else ep.camera_trajectory
+            level_lms = [
+                lm for lm in surviving
+                if lm.room_id is None
+                or any(r.room_id == lm.room_id and r.floor_level == cur_lvl for r in self.get_rooms(space_id))
+            ]
+            w_use = ep_w if (cur_lvl != 0 and len(ep_w) > 0) else st["wall_xz"]
+            f_use = ep_f if (cur_lvl != 0 and len(ep_f) > 0) else st["floor_xz"]
+            total_matched, total_created, lm_to_pid, _ = self._reconcile_rooms_for_level(
+                space_id=space_id,
+                floor_level=cur_lvl,
+                wall_xz=w_use,
+                floor_xz=f_use,
+                vs=vs,
+                traj_for_seg=traj_for_seg,
+                ep_cells=ep_cells,
+                level_landmarks=level_lms,
+                ts=ts,
+            )
 
         prev_room_by_lm: Dict[str, Optional[str]] = {lm.landmark_id: lm.room_id for lm in surviving}
         for lm in surviving:
@@ -1205,7 +1418,7 @@ class DeepSleepConsolidator:
                     anom["to_room_id"] = new_r
 
         active_total = len(self.get_rooms(space_id))
-        return active_total, rooms_matched, rooms_created
+        return active_total, total_matched, total_created
 
     # ------------------------------------------------------------------ core steps
 
