@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Tests-247%20passed-brightgreen.svg" alt="Tests: 247 passed">
+  <img src="https://img.shields.io/badge/Tests-269%20passed-brightgreen.svg" alt="Tests: 269 passed">
   <img src="https://img.shields.io/badge/Runtime-Pure%20CPU-orange.svg" alt="Runtime: Pure CPU">
 </p>
 
@@ -75,7 +75,7 @@ All numbers below were measured on pure CPU (`torch_loaded: false`) on real reco
 | Cold restart from SQLite | **16.1 ms** (Colab CPU: **27.6 ms**) | 100% recovery of rooms, 384D fingerprints (`cos = 0.9862`), physics, SPRT & L2 overrides |
 | LLM token compression | **48 tokens** (**255.2×** vs full scene) | `192`-byte JSON delta for chair shift (`1005:chair`) vs `12,251`-token raw scene JSON (`68.04×` vs two-visit `reloc` scene graphs) |
 | Online property learning | **`movable: CONFIRMED`** (`p = 0.7938`) | Beta + SPRT posterior across 3 visits without hardcoded class names |
-| CPU test suite | **204 passed, 1 skipped** | `pytest` with `torch` blocked (only optional `pybullet` benchmark skipped) |
+| CPU test suite | **269 passed, 0 failed** | Full `pytest` suite on pure CPU (`numpy` + `sqlite3`, zero `torch`) |
 
 ## Installation
 
