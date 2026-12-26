@@ -305,11 +305,13 @@ class FamiliarSceneMonitor:
         dedup_dist_m: float = 0.12,
         dedup_iou_thresh: float = 0.25,
         property_memory: Any = None,
+        geometry_mode: str = "spatial_3d",
     ) -> None:
         scale = float(scene_scale)
         if scale <= 0.0:
             raise ValueError(f"scene_scale must be positive, got {scene_scale}")
         self.scene_scale = scale
+        self.geometry_mode = str(geometry_mode).strip().lower()
         self.displacement_thresh_m = float(displacement_thresh_m) * scale
         self.hazard_dist_m = float(hazard_dist_m) * scale
         self.hazard_min_speed_mps = float(hazard_min_speed_mps) * scale
@@ -608,7 +610,7 @@ class FamiliarSceneMonitor:
                 s = (2.0 * np.asarray(he, dtype=np.float32)) if he is not None else None
             if r in self.baseline:
                 frame_known.append((r, self.baseline[r], c, s))
-                if float(np.linalg.norm(c - self.baseline[r]["xyz"])) >= self.displacement_thresh_m:
+                if self.geometry_mode != "semantic_2d" and float(np.linalg.norm(c - self.baseline[r]["xyz"])) >= self.displacement_thresh_m:
                     displaced_baseline_refs.add(r)
             elif r in self.discovered:
                 frame_known.append((r, self.discovered[r], c, s))
@@ -653,54 +655,61 @@ class FamiliarSceneMonitor:
             inst = brain.core.instances.get(iid) if iid is not None else None
             eff_vel = inst.velocity if (inst is not None and float(np.linalg.norm(inst.velocity)) > 1e-3) else vel
 
-            hz = self._check_dynamic_hazard(brain, iid, pos, eff_vel, me_pos)
-            if hz is not None:
-                key = f"DYNAMIC_HAZARD:{ref}"
-                candidate_map[key] = {
-                    "key": key, "kind": "DYNAMIC_HAZARD", "ref": ref, "iid": iid,
-                    "label": label, "xyz": pos.tolist(), "vel": eff_vel.tolist(),
-                    "conf": conf, **hz,
-                }
-                continue
+            if self.geometry_mode != "semantic_2d":
+                hz = self._check_dynamic_hazard(brain, iid, pos, eff_vel, me_pos)
+                if hz is not None:
+                    key = f"DYNAMIC_HAZARD:{ref}"
+                    candidate_map[key] = {
+                        "key": key, "kind": "DYNAMIC_HAZARD", "ref": ref, "iid": iid,
+                        "label": label, "xyz": pos.tolist(), "vel": eff_vel.tolist(),
+                        "conf": conf, **hz,
+                    }
+                    continue
 
             anchor = self.baseline.get(ref)
             if anchor is not None:
                 anchor["obs_count"] = int(anchor.get("obs_count", 1)) + 1
-                shift_m = float(np.linalg.norm(pos - anchor["xyz"]))
-                if shift_m >= self.displacement_thresh_m:
-                    key = f"DISPLACED_OBJECT:{ref}"
-                    ev_disp: Dict[str, Any] = {
-                        "key": key, "kind": "DISPLACED_OBJECT", "ref": ref, "iid": iid,
-                        "label": anchor["label"], "from_xyz": anchor["xyz"].tolist(),
-                        "to_xyz": pos.tolist(), "shift_m": shift_m,
-                        "surprise_sigma": float(surprises.get(iid, 0.0)) if iid is not None else 0.0,
-                    }
-                    props = self.get_object_properties(ref)
-                    if props:
-                        ev_disp["properties"] = props
-                    candidate_map[key] = ev_disp
+                if self.geometry_mode != "semantic_2d":
+                    shift_m = float(np.linalg.norm(pos - anchor["xyz"]))
+                    if shift_m >= self.displacement_thresh_m:
+                        key = f"DISPLACED_OBJECT:{ref}"
+                        ev_disp: Dict[str, Any] = {
+                            "key": key, "kind": "DISPLACED_OBJECT", "ref": ref, "iid": iid,
+                            "label": anchor["label"], "from_xyz": anchor["xyz"].tolist(),
+                            "to_xyz": pos.tolist(), "shift_m": shift_m,
+                            "surprise_sigma": float(surprises.get(iid, 0.0)) if iid is not None else 0.0,
+                        }
+                        props = self.get_object_properties(ref)
+                        if props:
+                            ev_disp["properties"] = props
+                        candidate_map[key] = ev_disp
             else:
-                match = self._match_known_3d_object(
-                    pos, size, frame_known=frame_known, displaced_baseline_refs=displaced_baseline_refs,
-                )
-                if match is not None:
-                    pool_name, known_ref, known_obj, match_dist = match
-                    if known_ref != ref:
-                        alts: List[str] = known_obj.setdefault("alt_labels", [])
-                        if label != known_obj["label"] and label not in alts:
-                            alts.append(label)
-                        known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
-                        self.dedup_merges += 1
-                        self.dedup_events.append({
-                            "tick": int(tick), "pool": pool_name,
-                            "incoming_ref": int(ref), "incoming_label": label,
-                            "merged_into_ref": int(known_ref),
-                            "canonical_label": str(known_obj["label"]),
-                            "dist": round(match_dist, 5),
-                        })
-                    else:
-                        known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
-                    continue
+                if self.geometry_mode == "semantic_2d":
+                    if ref in self.discovered:
+                        self.discovered[ref]["obs_count"] = int(self.discovered[ref].get("obs_count", 1)) + 1
+                        continue
+                else:
+                    match = self._match_known_3d_object(
+                        pos, size, frame_known=frame_known, displaced_baseline_refs=displaced_baseline_refs,
+                    )
+                    if match is not None:
+                        pool_name, known_ref, known_obj, match_dist = match
+                        if known_ref != ref:
+                            alts: List[str] = known_obj.setdefault("alt_labels", [])
+                            if label != known_obj["label"] and label not in alts:
+                                alts.append(label)
+                            known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
+                            self.dedup_merges += 1
+                            self.dedup_events.append({
+                                "tick": int(tick), "pool": pool_name,
+                                "incoming_ref": int(ref), "incoming_label": label,
+                                "merged_into_ref": int(known_ref),
+                                "canonical_label": str(known_obj["label"]),
+                                "dist": round(match_dist, 5),
+                            })
+                        else:
+                            known_obj["obs_count"] = int(known_obj.get("obs_count", 1)) + 1
+                        continue
 
                 key = f"NEW_OBJECT:{ref}"
                 candidate_map[key] = {
@@ -726,7 +735,11 @@ class FamiliarSceneMonitor:
             if ev["kind"] == "NEW_OBJECT":
                 ev_pos = np.asarray(ev["xyz"], dtype=np.float32)
                 ev_size = np.asarray(ev["size"], dtype=np.float32) if ev.get("size") is not None else None
-                dup = self._match_known_3d_object(ev_pos, ev_size, displaced_baseline_refs=displaced_baseline_refs)
+                dup = (
+                    None
+                    if self.geometry_mode == "semantic_2d"
+                    else self._match_known_3d_object(ev_pos, ev_size, displaced_baseline_refs=displaced_baseline_refs)
+                )
                 if dup is not None and dup[1] != ev["ref"]:
                     pool_name, known_ref, known_obj, match_dist = dup
                     alts = known_obj.setdefault("alt_labels", [])

@@ -64,10 +64,10 @@ class Law:
 
 # -------------------------------------------------------------------- db
 class LawDB:
-    def __init__(self, seed_config: Union[str, dict, None] = "seed_config.json", db_path: str = ":memory:"):
+    def __init__(self, seed_config: Union[str, dict, None] = "seed_config.json", db_path: str = ":memory:", conn: Optional[sqlite3.Connection] = None):
         self.tick = 0
         self.laws: Dict[Tuple, Law] = {}
-        self.db = sqlite3.connect(db_path, timeout=30.0)
+        self.db = conn if conn is not None else sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         self.db.execute("PRAGMA journal_mode=WAL;")
         self.db.execute("PRAGMA synchronous=NORMAL;")
         self.db.executescript("""
@@ -480,9 +480,10 @@ class _TrackState:
 # ------------------------------------------------------------------ loop
 class InferenceLoop:
     def __init__(self, core, seed_config: Union[str, dict, None] = "seed_config.json",
-                 sigma: float = 0.05, dt: float = DEFAULT_DT, oracle=None, db_path: str = ":memory:"):
+                 sigma: float = 0.05, dt: float = DEFAULT_DT, oracle=None, db_path: str = ":memory:",
+                 conn: Optional[sqlite3.Connection] = None):
         self.core = core
-        self.laws = LawDB(seed_config, db_path=db_path)
+        self.laws = LawDB(seed_config, db_path=db_path, conn=conn)
         self.sigma = sigma
         self.dt = dt
         self.oracle = oracle

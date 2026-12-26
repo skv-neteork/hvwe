@@ -104,7 +104,7 @@ class TopologicalHippocampus:
         "name, visual_fingerprint, room_objects_json, class_counts_json"
     )
 
-    def __init__(self, match_tau: float = 0.88, db_path: str = ':memory:', min_dwell_ticks: int = 12):
+    def __init__(self, match_tau: float = 0.88, db_path: str = ':memory:', min_dwell_ticks: int = 12, conn: Optional[sqlite3.Connection] = None):
         self.match_tau, self.min_dwell_ticks = float(match_tau), int(min_dwell_ticks)
         self.place_fingerprints: Dict[int, np.ndarray] = {}
         self.visual_fingerprints: Dict[int, np.ndarray] = {}
@@ -118,7 +118,7 @@ class TopologicalHippocampus:
         self.dwell_ticks: Dict[int, int] = {}
         self.active_chunk_spaces: Set[int] = {1}
 
-        self.db = sqlite3.connect(db_path, timeout=30.0)
+        self.db = conn if conn is not None else sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         self.db.execute('PRAGMA journal_mode=WAL;')
         self.db.execute('PRAGMA synchronous=NORMAL;')
         self.db.executescript(

@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from .sdk import RightHemisphere
 
 SERVER_NAME = "hvwe-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
@@ -21,6 +21,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "include_objects": {"type": "boolean", "default": True},
+                "space_id": {"type": "integer"},
             },
         },
     },
@@ -144,6 +145,11 @@ class HVWEMCPServer:
                     for oid, inst in b.core.instances.items()
                     if oid != b.self_id and inst.vis_state != 3
                 ]
+                ds = getattr(b, "deep_sleep", None)
+                if ds is not None and hasattr(ds, "get_landmarks"):
+                    sid_arg = args.get("space_id")
+                    lms = ds.get_landmarks(space_id=int(sid_arg) if sid_arg is not None else None)
+                    state["landmarks"] = [lm.to_dict() for lm in lms]
             ws = getattr(b, "workspace", None)
             if ws is not None:
                 state["scale_m"] = float(getattr(ws, "_scene_scale_m", 1.0))

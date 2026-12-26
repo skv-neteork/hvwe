@@ -117,9 +117,10 @@ class NumpyEncoder(json.JSONEncoder):
 
 class HierarchicalVectorWorldEngine:
     def __init__(self, db_path: str = ":memory:",
-                 default_blueprints: Optional[List[Blueprint]] = None):
+                 default_blueprints: Optional[List[Blueprint]] = None,
+                 conn: Optional[sqlite3.Connection] = None):
         self.db_path = db_path
-        self.db = sqlite3.connect(db_path, timeout=30.0)
+        self.db = conn if conn is not None else sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         enable_wal(self.db)
         self.db.execute('PRAGMA journal_mode=WAL;'); self.db.execute('PRAGMA synchronous=NORMAL;')
 

@@ -17,6 +17,10 @@ from .mental_workspace import MentalWorkspace
 from .callosum import CallosumBus, P0_AUTONOMOUS, P1_INTERRUPT, P2_MANDATORY, P3_DESIRABLE
 from .property_memory import PropertyMemory
 from .world_history import WorldDBConfig, WorldHistory
+from .geometry_mode import GeometryMode
+from .deep_sleep import DeepSleepConsolidator, EpisodeData
+from .bayesian_sleep import BayesianSleepCalibrator, ContextCalibration, load_calibrations
+from .room_topology import segment_rooms_from_structure
 
 import logging as _logging
 _log = _logging.getLogger(__name__)
@@ -27,21 +31,35 @@ class RightHemisphere:
     Принимает стандартизированные SensoryPulse от любых подключаемых адаптеров (зрение, слух, текст).
     """
     def __init__(self, memory_path: str = ":memory:", vector_dim: int = 512,
-                 dt: float = 0.05, horizon_steps: int = 5, lightweight: bool = False):
+                 dt: float = 0.05, horizon_steps: int = 5, lightweight: bool = False,
+                 geometry_mode: Union[str, GeometryMode] = "spatial_3d"):
         self.dt = dt
         self.vector_dim = vector_dim
         self.lightweight = bool(lightweight)
+        self.geometry_mode = (
+            geometry_mode
+            if isinstance(geometry_mode, GeometryMode)
+            else GeometryMode(str(geometry_mode).strip().lower())
+        )
         self.db_config = WorldDBConfig()
         self.property_memory = PropertyMemory(
             db_path=memory_path,
             auto_commit=self.db_config.auto_commit_properties,
         )
-        self.world_history = WorldHistory(self.property_memory.conn, config=self.db_config)
-        self.core = HierarchicalVectorWorldEngine(db_path=memory_path)
-        self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path)
+        self._shared_conn = self.property_memory.conn
+        self.world_history = WorldHistory(self._shared_conn, config=self.db_config)
+        self.deep_sleep = DeepSleepConsolidator(
+            self._shared_conn,
+            property_memory=self.property_memory,
+            world_history=self.world_history,
+        )
+        self.bayesian_sleep = BayesianSleepCalibrator(sleep_config=self.deep_sleep.config)
+        self.last_room_topology: Optional[dict] = None
+        self.core = HierarchicalVectorWorldEngine(db_path=memory_path, conn=self._shared_conn)
+        self.loop = InferenceLoop(self.core, dt=dt, db_path=memory_path, conn=self._shared_conn)
         self.ctrl = CognitiveController(
             self.core, self.loop, bridge=None,
-            horizon_steps=horizon_steps, dt=dt, db_path=memory_path
+            horizon_steps=horizon_steps, dt=dt, db_path=memory_path, conn=self._shared_conn
         )
         self.canvas = MentalCanvas(self.core, self.loop.laws, bridge=None, dt=0.02)
         self.tick = int(self.core.tick_counter)
@@ -52,7 +70,7 @@ class RightHemisphere:
         self.dynamometer = VirtualDynamometer(self.core, self.loop.laws)
         self.current_space_id: int = 1
         self._max_space_id: int = 1
-        self.hippocampus = TopologicalHippocampus(db_path=memory_path)
+        self.hippocampus = TopologicalHippocampus(db_path=memory_path, conn=self._shared_conn)
         from .physics_map import PlacePhysics
         self.physics_map = PlacePhysics(self.hippocampus.db)   # разреженно: записи только там, где физика отличается от умолчания
         self.observed_labels: Dict[int, str] = {}
@@ -62,7 +80,7 @@ class RightHemisphere:
         self._ema_vels: Dict[tuple, np.ndarray] = {}
         self.episode_roster: Dict[int, dict] = {}
         self.neural_field = NeuralField()
-        self.cortical_memory = CorticalPairMemory(db_path=memory_path, in_dim=vector_dim)
+        self.cortical_memory = CorticalPairMemory(db_path=memory_path, in_dim=vector_dim, conn=self._shared_conn)
         self.neural_field.attach_cortical(self.cortical_memory)
         self.workspace = MentalWorkspace(self)
         self.ctrl.limbic.neural_field = self.neural_field
@@ -457,7 +475,11 @@ class RightHemisphere:
             else:
                 sp = item
 
-            w_coords, cov_xyz = sp.to_world_coords_and_cov(ego_pos=me.coords, ego_yaw_rad=ego_yaw_rad)
+            if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+                w_coords = np.asarray(sp.coords, dtype=np.float32).reshape(3)
+                cov_xyz = np.eye(3, dtype=np.float32) * 0.01
+            else:
+                w_coords, cov_xyz = sp.to_world_coords_and_cov(ego_pos=me.coords, ego_yaw_rad=ego_yaw_rad)
             eff_sigma = float(np.sqrt(np.trace(cov_xyz) / 3.0))
             if sp.essence_vector is not None and len(sp.essence_vector) == self.vector_dim:
                 ess = np.asarray(sp.essence_vector, dtype=np.float32)
@@ -700,6 +722,31 @@ class RightHemisphere:
             cortical_routing = {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
             self.last_decision = {"mode": "LIGHTWEIGHT", "action": "OBSERVE", "threat_level": 0.0}
             self.last_forecast = None
+        elif self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            self._last_surprises = loop_res.get("surprises", {})
+            act_ids = [i for i in self.core.instances if i != self.self_id and self.core.instances[i].vis_state != 3]
+            dyn_events, causal_events, social_rels, world_ev = [], [], [], []
+            nf_res = self.neural_field.step_from_core(self.core, self.observed_labels, self.self_id, dt=self.dt)
+            _cort_items = []
+            for _ciid in list(visible_iids)[:12]:
+                _cinst = self.core.instances.get(_ciid)
+                if _cinst is None:
+                    continue
+                _clbl = self.observed_labels.get(_ciid, f"bp_{_cinst.blueprint_id}")
+                self.cortical_memory.update_behavioral_vec(
+                    _clbl, mass=float(_cinst.mass), speed=0.0,
+                    is_agent=bool(_cinst.is_agent), static_ticks=st_ticks.get(_ciid, 0),
+                    props=_cinst.props,
+                )
+                _cort_items.append({
+                    "iid": _ciid, "bp_id": _cinst.blueprint_id, "label": _clbl,
+                    "v64": self.cortical_memory.build_hybrid_64(_clbl, _cinst.essence),
+                    "coords": _cinst.coords, "is_agent": bool(_cinst.is_agent),
+                    "surprise": float(self._last_surprises.get(_ciid, 0.0)), "innate": 0.0, "hazard_flag": False,
+                })
+            cortical_routing = self.cortical_memory.route_focus(_cort_items) if _cort_items else {"threat_physics": [], "social_utility": [], "novelty_sleep": []}
+            self.last_decision = {"mode": "SEMANTIC_2D", "action": "OBSERVE", "threat_level": 0.0}
+            self.last_forecast = None
         else:
             act_ids, dyn_events, causal_events, social_rels, world_ev, nf_res, cortical_routing = (
                 self._run_heavy_step_pipeline(visible_iids, stage2_iids, loop_res, st_ticks)
@@ -757,6 +804,8 @@ class RightHemisphere:
         scale_m: Union[float, str, None] = None,
     ) -> dict:
         """Загружает реальный 3D scene_graph.json в MentalWorkspace с автопробросом PropertyMemory и physics_map."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.load_scene_graph is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         meta = ws.load_scene_graph(
@@ -787,6 +836,8 @@ class RightHemisphere:
         notify_cortex: bool = False,
     ) -> dict:
         """Мысленный проход от start_xyz до goal_xyz по реальной 3D-сцене (работает и в lightweight=True без torch)."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.imagine_route is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
@@ -825,6 +876,8 @@ class RightHemisphere:
         notify_cortex: bool = False,
     ) -> dict:
         """Мысленный перенос 3D-объекта [dx, dy, dz] от start_xyz до goal_xyz по реальной 3D-сцене (без torch)."""
+        if self.geometry_mode == GeometryMode.SEMANTIC_2D:
+            raise RuntimeError("MentalWorkspace.imagine_carry is disabled in semantic_2d mode")
         ws = self._get_workspace()
         sid = int(space_id) if space_id is not None else int(self.current_space_id)
         if scene_graph is not None:
@@ -854,7 +907,7 @@ class RightHemisphere:
 
 
 
-    def sleep_consolidate(self, cloud_ask_fn=None, strategist=None) -> dict:
+    def sleep_consolidate(self, cloud_ask_fn=None, strategist=None, episodes=None) -> dict:
         replay_stats = self.ctrl.foresight.hippocampal_replay(law_db=self.loop.laws, dt=self.dt)
         pruned = self.ctrl.predictor.prune_noise(current_tick=self.tick) + self.neural_field.prune_synaptic_noise()
         purged = self.ctrl.space.gc_lost_instances(current_tick=self.tick, ttl_ticks=50)
@@ -896,9 +949,130 @@ class RightHemisphere:
             max_commits_per_scene=self.db_config.max_commits_per_scene,
         )
         self.property_memory.prune_stale(ttl_sec=self.db_config.unconfirmed_ttl_sec)
+        deep_sleep_res = None
+        bayesian_sleep_res = None
+        room_topology_res = None
+        if episodes is not None:
+            if isinstance(episodes, EpisodeData):
+                ep_list = [episodes]
+                deep_sleep_res = self.deep_sleep.consolidate_episode(episodes).to_dict()
+            else:
+                ep_list = list(episodes)
+                deep_sleep_res = self.deep_sleep.consolidate_episodes(ep_list).to_dict()
+            if len(ep_list) >= 2:
+                bayesian_sleep_res = self.bayesian_sleep.calibrate_and_gate(
+                    ep_list, self.world_history.conn
+                ).to_dict()
+            if ep_list:
+                sid = int(ep_list[-1].space_id)
+                room_topology_res = self.get_rooms(space_id=sid)
+                self.last_room_topology = room_topology_res
         return {"replay": replay_stats, "pruned_noise_rules": pruned, "purged_ram_objects": len(purged),
                 "active_rules": len(self.ctrl.predictor.rules), "ram_objects": len(self.core.instances),
-                "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed, "cortical_batch_reviewed": cortical_batch_reviewed}
+                "cloud_sleep_refinement": llm_sleep, "cortical_replayed": cortical_replayed,
+                "cortical_batch_reviewed": cortical_batch_reviewed, "deep_sleep": deep_sleep_res,
+                "bayesian_sleep": bayesian_sleep_res, "room_topology": room_topology_res}
+
+    def get_sensor_calibration(
+        self,
+        space_id: Optional[int] = None,
+        geometry_mode: Optional[str] = None,
+    ) -> ContextCalibration:
+        """Return the active hierarchical (delta_xyz, sigma_m) calibration from SQLite."""
+        sid = int(self.current_space_id if space_id is None else space_id)
+        mode = str(geometry_mode if geometry_mode is not None else self.geometry_mode.value)
+        cals = load_calibrations(self.world_history.conn)
+        return self.bayesian_sleep.lookup_calibration(cals, mode, sid)
+
+    def get_rooms(self, space_id: Optional[int] = None) -> dict:
+        """Return persistent topological rooms, portals, shared walls, and stairways from SQLite."""
+        sid = int(self.current_space_id if space_id is None else space_id)
+        rooms = self.deep_sleep.get_rooms(sid)
+        edges = self.deep_sleep.get_room_edges(sid)
+        portals = [e for e in edges if e["edge_kind"] == "portal"]
+        shared_walls = [e for e in edges if e["edge_kind"] == "shared_wall"]
+        stairways = [e for e in edges if e["edge_kind"] == "stairway"]
+        return {
+            "space_id": sid,
+            "n_rooms": len(rooms),
+            "rooms": [r.to_dict() for r in rooms],
+            "portals": portals,
+            "shared_walls": shared_walls,
+            "stairways": stairways,
+        }
+
+    def rename_room(self, room_id: str, name: str) -> bool:
+        """Assign a persistent human/semantic name to a room (preserved across future sleeps)."""
+        return self.deep_sleep.rename_room(room_id, name)
+
+    def query_room(self, name_or_id: str, space_id: Optional[int] = None) -> dict:
+        """Return a compact LLM-ready summary of one room (landmarks + adjacent portals/walls/stairs)."""
+        sid = None if space_id is None else int(space_id)
+        rm = self.deep_sleep.resolve_room(name_or_id, space_id=sid)
+        if rm is None:
+            return {"found": False, "query": str(name_or_id)}
+        lms = self.deep_sleep.get_landmarks(space_id=rm.space_id, room_id=rm.room_id)
+        edges = [
+            e for e in self.deep_sleep.get_room_edges(rm.space_id)
+            if e["room_a"] == rm.room_id or e["room_b"] == rm.room_id
+        ]
+        return {
+            "found": True,
+            "room": rm.to_dict(),
+            "landmarks": [
+                {
+                    "landmark_id": lm.landmark_id,
+                    "label": lm.label,
+                    "xyz": [round(float(x), 3) for x in lm.xyz],
+                    "permanence": lm.permanence,
+                    "status": lm.status,
+                }
+                for lm in lms
+            ],
+            "edges": edges,
+        }
+
+    def what_changed_in_room(
+        self,
+        name_or_id: str,
+        space_id: Optional[int] = None,
+        limit_episodes: int = 5,
+    ) -> dict:
+        """Return a compact JSON delta of recent MOVED/NEW/MISSING anomalies in one room."""
+        sid = None if space_id is None else int(space_id)
+        rm = self.deep_sleep.resolve_room(name_or_id, space_id=sid)
+        if rm is None:
+            return {"found": False, "query": str(name_or_id), "changes": []}
+        changes = self.deep_sleep.get_room_changes(
+            room_id=rm.room_id, space_id=rm.space_id, limit_episodes=limit_episodes
+        )
+        return {
+            "found": True,
+            "room_id": rm.room_id,
+            "name": rm.name,
+            "floor_level": int(rm.floor_level),
+            "n_changes": len(changes),
+            "changes": changes,
+        }
+
+    def segment_rooms(
+        self,
+        wall_xz,
+        floor_xz,
+        voxel_size_m: float = 0.2,
+        camera_trajectory=None,
+        objects=None,
+    ) -> dict:
+        """Run pure-NumPy 2D geometric room, portal, and shared-wall segmentation."""
+        res = segment_rooms_from_structure(
+            wall_xz=wall_xz,
+            floor_xz=floor_xz,
+            voxel_size_m=voxel_size_m,
+            camera_trajectory=camera_trajectory,
+            objects=objects,
+        ).to_dict()
+        self.last_room_topology = res
+        return res
 
 
 
@@ -1257,6 +1431,9 @@ class RightHemisphere:
         return self.world_history.checkout_at(commit_id_or_ts, scene_id=scene_id)
 
     def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         try:
             self._persist_instance_labels()
         except Exception:

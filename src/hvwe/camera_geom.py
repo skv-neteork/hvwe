@@ -8,7 +8,7 @@
 Всё универсально: ничего про баскетбол; движется ли камера, решает невязка модели «только поворот».
 """
 import math
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -83,16 +83,49 @@ def vertical_plane_point(u, v, f, cx, cy, rc2w, h, P_foot) -> Optional[np.ndarra
     return C + t * d if t > 0 else None
 
 
-def height_from_depth(us, vs, z, f, cx, cy, rc2w) -> Optional[float]:
-    """Высота камеры над полом по глубине точек пола: h_i = -(Rc2w·z·луч)_y; медиана ближней половины (дальняя моно-глубина шумит)."""
-    us, vs, z = map(np.asarray, (us, vs, z))
+def height_from_depth(
+    us,
+    vs,
+    z,
+    f,
+    cx,
+    cy,
+    rc2w,
+    max_near_z: float = 12.0,
+    near_percentile: float = 30.0,
+    bounds: Optional[Tuple[float, float]] = None,
+) -> Optional[float]:
+    """Высота камеры над полом по глубине точек пола: h_i = -(Rc2w·z·луч)_y.
+
+    Использует ближние точки пола (нижний перцентиль глубины и z <= max_near_z, если их достаточно)
+    и MAD-отсечение выбросов, чтобы дальняя моно-глубина и смещение угла не раздували высоту камеры.
+    """
+    us, vs, z = map(lambda a: np.asarray(a, dtype=np.float64), (us, vs, z))
+    ok = np.isfinite(us) & np.isfinite(vs) & np.isfinite(z) & (z > 0.25)
+    us, vs, z = us[ok], vs[ok], z[ok]
     if len(z) < 20:
         return None
+    near_cap = z <= float(max_near_z)
+    if int(near_cap.sum()) >= 20:
+        us, vs, z = us[near_cap], vs[near_cap], z[near_cap]
     r = np.stack([(us - cx) / f, (vs - cy) / f, np.ones_like(us, dtype=np.float64)], 1) * z[:, None]
     hy = -(r @ rc2w.T)[:, 1]
-    near = z <= np.median(z)
-    hv = hy[near & (hy > 0.2)]
-    return float(np.median(hv)) if len(hv) >= 10 else None
+    z_cut = float(np.percentile(z, float(np.clip(near_percentile, 10.0, 50.0))))
+    hv = hy[(z <= z_cut) & (hy > 0.2)]
+    if len(hv) < 10:
+        hv = hy[(z <= np.median(z)) & (hy > 0.2)]
+    if len(hv) < 10:
+        return None
+    med = float(np.median(hv))
+    mad = float(np.median(np.abs(hv - med)))
+    if mad > 1e-4:
+        inliers = hv[np.abs(hv - med) <= 2.5 * 1.4826 * mad]
+        if len(inliers) >= 6:
+            med = float(np.median(inliers))
+    if bounds is not None:
+        lo, hi = float(bounds[0]), float(bounds[1])
+        med = float(np.clip(med, lo, hi))
+    return med
 
 
 def _seg_lines(segs):
@@ -218,3 +251,59 @@ def calibrate_from_people(feet, heads, cx, cy, W, H, f_fixed=None, f0=None, roll
         return fixed
     free = search(list(W * np.exp(np.linspace(math.log(0.4), math.log(3.0), 15))))
     return free if free[2] < 0.5 * fixed[2] else fixed          # фокус меняем, только если вертикали явно это требуют
+
+
+def classify_camera_motion(
+    samples: Sequence[Tuple[float, float]],
+    min_inlier_ratio: float = 0.75,
+    max_rot_residual: float = 0.035,
+    min_samples: int = 3,
+) -> dict:
+    """Distinguish a stationary pan/tilt/zoom camera from a translating (moving) camera.
+
+    `samples` is a sequence of `(homography_inlier_ratio, rot_zoom_orthogonality_residual)`.
+    A stationary camera must satisfy BOTH high homography inlier consensus AND low
+    pure-rotation residual; parallax from camera translation violates at least one.
+    """
+    valid = [
+        (float(inl), float(res))
+        for inl, res in (samples or ())
+        if math.isfinite(float(inl)) and math.isfinite(float(res))
+    ]
+    if len(valid) < int(min_samples):
+        return {
+            "fixed": False,
+            "median_inlier_ratio": float(np.median([a for a, _ in valid])) if valid else 0.0,
+            "median_residual": float(np.median([b for _, b in valid])) if valid else 1.0,
+            "n_samples": len(valid),
+        }
+    med_inl = float(np.median([a for a, _ in valid]))
+    med_res = float(np.median([b for _, b in valid]))
+    is_fixed = bool(med_inl >= float(min_inlier_ratio) and med_res <= float(max_rot_residual))
+    return {
+        "fixed": is_fixed,
+        "median_inlier_ratio": round(med_inl, 4),
+        "median_residual": round(med_res, 4),
+        "n_samples": len(valid),
+    }
+
+
+def resolve_fixed_camera_mode(
+    cam_motion_fixed: bool,
+    camera_env: str = "auto",
+    pose_mode: Optional[str] = None,
+) -> bool:
+    """Resolve whether the 2D-homography stationary-camera (CamRot) branch should run.
+
+    When external 6-DoF poses are supplied (`pose_mode == "pose_6dof"`), the runner
+    must NOT activate the 2D-homography fixed-camera branch (even if the camera
+    starts stationary for the first second): `UnifiedEyes` already transforms
+    camera-frame detections using the exact 6-DoF `(R_c2w, t_c2w)`, whereas
+    `FIXED=True` pre-rotates detections with `CamRot` and skips 6-DoF floor updates.
+    """
+    env = str(camera_env or "auto").strip().lower()
+    if env in ("fixed", "moving"):
+        return env == "fixed"
+    if str(pose_mode or "").strip().lower() == "pose_6dof":
+        return False
+    return bool(cam_motion_fixed)

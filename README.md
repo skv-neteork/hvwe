@@ -5,13 +5,13 @@
 <h1 align="center">HVWE — Hierarchical Vector World Engine</h1>
 
 <p align="center">
-  <strong>v0.2.0</strong> · 3D-first spatial world model for LLM and robotics agents
+  <strong>v0.3.0</strong> · 3D-first spatial world model for LLM and robotics agents
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Tests-204%20passed-brightgreen.svg" alt="Tests: 204 passed">
+  <img src="https://img.shields.io/badge/Tests-273%20passed-brightgreen.svg" alt="Tests: 273 passed">
   <img src="https://img.shields.io/badge/Runtime-Pure%20CPU-orange.svg" alt="Runtime: Pure CPU">
 </p>
 
@@ -26,20 +26,17 @@
 
 Instead of streaming raw video frames into a multimodal LLM every second, HVWE maintains a persistent 3D metric map of rooms, objects, physical laws, and learned affordances on CPU (requiring only `numpy` and SQLite, zero `torch`). Incoming observations are reconciled against the 3D scene baseline so the upstream LLM only receives compact ~48-token JSON deltas when something genuinely changes or poses a hazard.
 
-## What's new in v0.2.0
+## What's new in v0.3.0
 
-`v0.2.0` is the persistent-world release on top of `v0.1.0`. The CPU test suite is **204 passed, 1 skipped** (`pybullet` optional).
+`v0.3.0` adds **Unified 3D Eyes**, native **6-DoF ARKit / VIO / IMU** pose ingestion, always-on **StructuralMap** geometry, **Deep Sleep** multi-visit consolidation, **Multi-Room Persistent Topology**, and **Block 2 Bayesian Sleep** calibration on top of `v0.2.0` — all pure CPU (`numpy` + single shared `sqlite3` connection, zero `torch`).
 
-- **Persistent SQLite world DB + event log.** `WorldDBConfig` enables WAL on `world.hvwe.db`. `WorldHistory` records a Git-like `world_commits` event log (`diff`, `checkout_at`, TTL pruning). Loaded scene objects and human-readable labels (`chair`, `cabinet`, `trash can`) survive process restart, including `hvwe-mcp --db`.
-- **Automatic metric scale and movability priors.** `canonical_priors.py` estimates uncalibrated monocular scenes with `auto_prior` (`scale_m="auto"`) from typical object sizes, and supplies low-confidence `movable` priors until PropertyMemory has observations.
-- **OBB carry imagination.** MentalWorkspace uses 2D oriented-box SAT for spatial clearance, including 90° yaw, exposed as MCP tool `hvwe_imagine_carry`.
-- **`hvwe-mcp` 0.2.0.** Thin pure-CPU JSON-RPC / MCP stdio server: `hvwe_world_state`, `hvwe_recognize_room`, `hvwe_imagine_walk`, `hvwe_imagine_carry`, `hvwe_world_diff`, `hvwe_checkout_at`.
+- **Unified 3D Eyes (`unified_eyes.py`).** Single universal 3D tracking & Bayesian confirmation loop with zero per-class or per-scene hardcodes, geometry-first association, sustained-shift `static_unlatched` detection (verified on real monocular iPhone kettle-move video), visibility-aware pruning, and always-on 3D `StructuralMap` (walls + traversable floor).
+- **Native 6-DoF / 3-DoF external poses (`pose_io.py`).** Direct SpatialCapture ARKit 6-DoF, SpectacularAI VIO, and raw 100 Hz IMU gravity-upright support with per-frame intrinsics and DepthPro metric depth.
+- **Deep Sleep & Multi-Room Memory (`deep_sleep.py`, `room_topology.py`).** Pure-NumPy + SQLite multi-visit fusion with `Beta(1, 1)` landmark permanence, majority-vote 2D wall/floor occupancy, 2D structural `SE(2)+dy` alignment with safe refusal, Saddle-Pinch room/portal/shared-wall segmentation, persistent cross-visit `room_id` reconciliation via 2D cell-IoU, cross-label furniture synonyms, and `from_room_id`/`to_room_id` on `MOVED_LANDMARK`.
+- **Bayesian Sleep Calibration (`bayesian_sleep.py`).** Fixed 3-level Empirical Bayes shrinkage (`global -> mode -> (mode, space_id)`), isolated `:memory:` raw replay with `SE(2)+dy` before residual scoring, Next-Visit Surprise NLL (`+3*log(sigma)`) + balanced visibility BCE, anti-creep per-visit guard, and `UnexplainedResidualTicket` with `room_breakdown` / `worst_room_id`.
+- **Verified on real multi-room 6-DoF walkthroughs (`sc_long1`, `sc_k1` → `sc_k2`, `kettle`).** `sc_long1` (37.5 m): `0.489 m` loop closure, `0` pose jumps, `18` objects, `2` rooms + shared wall (`2.63 m`). `sc_k1 → sc_k2` (Kitchen → Living room): `SE(2)+dy` `yaw=-54.5°`, `wall_overlap=89.2%`, `residual=5.8 cm`, `2` persistent rooms (`rm_1_01`, `rm_1_02`), `1` portal (`1.11 m`), `1` shared wall (`4.92 m`), zero `null` landmark IDs.
 
-### Known limitation
-
-The bundled monocular video extractor (`VGGT` + `YOLO`) is still experimental on long or complex real-world walkthroughs, for example outdoor-to-indoor turns. Sliding-window trajectory alignment (`Sim(3)` / pose-graph) and multi-frame instance tracking are scheduled for `v0.3.0`. `v0.2.0` is the persistent metric world, MCP, and carry/walk layer on top of an already extracted `scene_graph.json`.
-
-See [CHANGELOG.md](CHANGELOG.md) for the full `v0.2.0` notes.
+See [CHANGELOG.md](CHANGELOG.md) for the full `v0.3.0` and `v0.2.0` release notes.
 
 ## VLM vs HVWE
 
@@ -78,7 +75,7 @@ All numbers below were measured on pure CPU (`torch_loaded: false`) on real reco
 | Cold restart from SQLite | **16.1 ms** (Colab CPU: **27.6 ms**) | 100% recovery of rooms, 384D fingerprints (`cos = 0.9862`), physics, SPRT & L2 overrides |
 | LLM token compression | **48 tokens** (**255.2×** vs full scene) | `192`-byte JSON delta for chair shift (`1005:chair`) vs `12,251`-token raw scene JSON (`68.04×` vs two-visit `reloc` scene graphs) |
 | Online property learning | **`movable: CONFIRMED`** (`p = 0.7938`) | Beta + SPRT posterior across 3 visits without hardcoded class names |
-| CPU test suite | **204 passed, 1 skipped** | `pytest` with `torch` blocked (only optional `pybullet` benchmark skipped) |
+| CPU test suite | **273 passed, 0 failed** | Full `pytest` suite on pure CPU (`numpy` + `sqlite3`, zero `torch`) |
 
 ## Installation
 
